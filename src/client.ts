@@ -31,7 +31,7 @@ import type {
 } from "@browsercore/contracts";
 import { createCookieJar, CookieDomainError, type CookieJar } from "@browsercore/cookies";
 import { getProfile, type BrowserProfile } from "@browsercore/profiles";
-import { AbortError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
+import { AbortError, FetchConfigError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
 import { dispatchHttp1, dispatchHttp2, type PooledConnection } from "./dispatch.js";
 import { createPool, type ConnectionPool, type PoolOptions } from "./pool.js";
 import {
@@ -145,6 +145,32 @@ export interface FetchClientOptions {
      */
     readonly retryOnStaleConnection?: boolean;
     /**
+     * Opt-in certificate chain verification: raw DER-encoded trust-anchor
+     * (root) certificates. Present and non-empty → EVERY TLS connection this
+     * client makes (direct or proxied — TLS always terminates at the origin)
+     * has its chain built to one of the anchors and validated according to
+     * @browsercore/tls's certificate-validation rules (see the
+     * certificate-validation notes in that package's README for the exact
+     * checks and limitations), in addition to the hostname check. Absent or
+     * empty → hostname-only, exactly the historical behaviour; the default is
+     * deliberately unchanged so consumers behind TLS-inspecting proxies or
+     * private CAs are unaffected unless they opt in.
+     *
+     * The anchors are copied + frozen at {@link createClient}: later mutation
+     * of the caller's array or buffers never changes what is verified. Each
+     * entry must be a non-empty one-byte-per-element array view of the DER
+     * bytes — a `Uint8Array` (any realm), a `Buffer`, a `Uint8ClampedArray`;
+     * it is accepted structurally and copied into a plain `Uint8Array`.
+     * Wider element sizes (a PEM mis-decode into `Uint16Array`), `DataView`,
+     * and non-views raise {@link FetchConfigError} at createClient, never a
+     * per-connection error.
+     *
+     * CLIENT-LEVEL ONLY by design: a per-request override would need its own
+     * connection-pool key, so there is deliberately no per-request option —
+     * create a second client instead.
+     */
+    readonly trustAnchors?: readonly Uint8Array[];
+    /**
      * Test seam: override how the transport for an origin is established.
      * When provided, this is called instead of opening a real TCP transport +
      * TLS handshake. It must return a {@link Transport} that speaks the bytes
@@ -192,6 +218,55 @@ function resolveProxy(options: FetchOptions | undefined, defaults: FetchClientOp
 /** Resolve the effective timeout from options + client defaults. */
 function resolveTimeout(options: FetchOptions | undefined, defaults: FetchClientOptions | undefined): number {
     return options?.timeoutMs ?? defaults?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * Whether a value is a one-byte-per-element view over bytes — the shape raw
+ * DER can honestly arrive in. Structural, NOT `instanceof`: a `Uint8Array`
+ * created in another VM realm (a sandboxed bundle, a worker context) fails
+ * `instanceof` against this realm's constructor, so a VALID DER anchor would
+ * be misrejected. Anything view-shaped but not one byte per element is almost
+ * certainly a PEM mis-decode (`Uint16Array`) or the wrong object
+ * (`DataView` — no `BYTES_PER_ELEMENT`) and is rejected with the typed error.
+ */
+function isByteView(value: unknown): value is Uint8Array {
+    return ArrayBuffer.isView(value) && (value as ArrayBufferView & { readonly BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT === 1;
+}
+
+/**
+ * Normalize + validate the opt-in trust anchors ONCE, at client creation.
+ *
+ * Absent or empty → `undefined`, so nothing anchor-shaped reaches the pool or
+ * the TLS layer and a verification-off connection passes tls the exact
+ * options object it always did. Entries are validated defensively at this
+ * boundary — options come from callers, and a non-byte-view entry or an
+ * empty DER buffer can never build a chain — raising `FetchConfigError` HERE
+ * (early, at the misconfiguration's call site) instead of failing one TLS
+ * handshake on some later connection. The returned value is a frozen deep
+ * copy (each entry copied into THIS realm's plain `Uint8Array`, so a
+ * cross-realm input is normalized too): the caller keeps ownership of their
+ * array and buffers, and mutating them after createClient must not change
+ * what later connections verify.
+ */
+function resolveTrustAnchors(anchors: readonly Uint8Array[] | undefined): readonly Uint8Array[] | undefined {
+    if (anchors === undefined || anchors.length === 0) {
+        return undefined;
+    }
+    for (const [index, entry] of anchors.entries()) {
+        if (!isByteView(entry)) {
+            throw new FetchConfigError(
+                `trustAnchors[${index}] must be a Uint8Array of raw DER-encoded certificate bytes`,
+                { details: { index } },
+            );
+        }
+        if (entry.length === 0) {
+            throw new FetchConfigError(
+                `trustAnchors[${index}] is empty — pass raw DER-encoded root certificates (e.g. via @browsercore/tls pemToDer)`,
+                { details: { index } },
+            );
+        }
+    }
+    return Object.freeze(anchors.map((der) => new Uint8Array(der)));
 }
 
 /**
@@ -334,6 +409,10 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     const resolvedEvents = options?.events ?? options?.platform?.events;
     const resolvedCrypto = options?.crypto ?? options?.platform?.crypto?.provider;
     const resolvedCompression = options?.compression ?? options?.platform?.compression;
+    // Trust anchors are validated + frozen exactly once, here — every pooled
+    // dial (direct or proxied) reuses the same immutable copy, and invalid
+    // entries fail at the createClient call site (FetchConfigError).
+    const resolvedTrustAnchors = resolveTrustAnchors(options?.trustAnchors);
     // The CLIENT resolves time exactly once (audit #6: fetch held the Platform
     // yet ignored platform.time). The proxy dialer's platform deliberately
     // keeps its throwing time getter — the dialer must not touch time; only
@@ -372,6 +451,12 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     // crypto anyway and throws without it — sees the same resolution.
     if (resolvedCompression !== undefined) {
         poolOptions.compression = resolvedCompression;
+    }
+    // Conditional assignment keeps `trustAnchors` ABSENT (not `undefined`)
+    // under exactOptionalPropertyTypes when the option is off — the pool and
+    // the TLS layer then see today's shape exactly.
+    if (resolvedTrustAnchors !== undefined) {
+        poolOptions.trustAnchors = resolvedTrustAnchors;
     }
     if (options?.transportFactory !== undefined) {
         poolOptions.transportFactory = options.transportFactory;

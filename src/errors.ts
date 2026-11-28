@@ -46,6 +46,32 @@ export class FetchError extends Error {
     }
 }
 
+/**
+ * The client's own configuration is invalid — raised at `createClient`,
+ * before any request is issued.
+ *
+ * The opt-in trust anchors (`FetchClientOptions.trustAnchors`) validate their
+ * entries eagerly at this boundary: a non-`Uint8Array` entry or an empty DER
+ * buffer can never build a chain, so failing at construction surfaces the
+ * misconfiguration at the call site instead of on some later TLS handshake.
+ */
+export class FetchConfigError extends FetchError {
+    public override readonly kind = "FetchConfigError" as const;
+
+    constructor(
+        message: string,
+        options?: {
+            details?: FetchErrorDetails;
+            cause?: Error;
+            url?: string;
+            requestId?: FetchRequestId;
+        },
+    ) {
+        super(message, options);
+        this.name = "FetchConfigError";
+    }
+}
+
 /** The request exceeded the configured timeout before completing. */
 export class FetchTimeoutError extends FetchError {
     public override readonly kind = "FetchTimeoutError" as const;

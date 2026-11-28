@@ -218,6 +218,48 @@ const r = await client.fetch("https://example.com", {
 });
 ```
 
+### Certificate verification (opt-in trust anchors)
+
+`FetchClientOptions.trustAnchors` opts in to certificate chain verification
+with raw DER-encoded trust-anchor (root) certificates. When present and
+non-empty, EVERY TLS connection the client makes — direct or proxied (TLS
+always terminates at the origin, never at the proxy) — is verified against
+those anchors IN ADDITION to the hostname check.
+
+- **Without `trustAnchors`, only the hostname check runs.** Absent or empty →
+  hostname-only, the historical behaviour; the default is deliberately
+  unchanged (verification on by default would break consumers behind
+  TLS-inspecting proxies or talking to private CAs).
+- **With `trustAnchors`, the server's chain is built to one of the anchors
+  and validated according to the @browsercore/tls certificate-validation
+  rules** — see the certificate-validation notes in the README of
+  @browsercore/tls for the exact checks and their current limitations. The
+  one limitation stable across this whole stack: there is NO revocation
+  checking (no CRL, no OCSP) anywhere.
+- **Anchors are copied + frozen at `createClient`**: mutating the caller's
+  array or buffers afterwards never changes what later connections verify.
+- **Validation is eager**: each entry must be a non-empty byte view (a
+  `Uint8Array`; any one-byte-per-element view, e.g. a `Buffer` or a
+  cross-realm `Uint8Array`, is accepted) of raw DER bytes; violations raise
+  `FetchConfigError` at `createClient`, never a per-connection error.
+- **Failure surfacing**: a failed verification raises the existing
+  `FetchError` with the underlying TLS error intact on `cause`.
+- **Client-level only**: a per-request override would need its own
+  connection-pool key, so there is deliberately no per-request option —
+  create a second client instead.
+
+Obtain raw DER roots from a PEM with the tls package's `pemToDer`:
+
+```ts
+import { createClient } from "@browsercore/fetch";
+import { pemToDer } from "@browsercore/tls";
+
+const client = createClient({
+    platform,
+    trustAnchors: [pemToDer(rootPem), pemToDer(privateCaPem)],
+});
+```
+
 ## Types
 
 | Export | Kind | Purpose |
@@ -225,12 +267,13 @@ const r = await client.fetch("https://example.com", {
 | `fetch()` | function | Top-level convenience, creates a default client |
 | `createClient()` | function | Build a reusable client with defaults |
 | `FetchClient` | interface | Reusable client (fetch + close) |
-| `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, Platform) |
+| `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, Platform) |
 | `FetchOptions` | interface | Per-request options (method, headers, body, profile, signal, …) |
 | `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone()) |
 | `FetchMethod` | type union | `GET \| POST \| PUT \| PATCH \| DELETE \| HEAD \| OPTIONS` |
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
 | `FetchError` | class | Base typed error (kind/details/cause) |
+| `FetchConfigError` | class | Invalid client configuration (e.g. a bad `trustAnchors` entry), raised at `createClient` |
 | `FetchTimeoutError` | class | Request exceeded timeout |
 | `RedirectError` | class | Redirect loop / limit exceeded |
 | `ProtocolError` | class | ALPN negotiation failure |
