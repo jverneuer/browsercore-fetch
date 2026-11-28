@@ -32,8 +32,17 @@ import type {
 import { createCookieJar, CookieDomainError, type CookieJar } from "@browsercore/cookies";
 import { getProfile, type BrowserProfile } from "@browsercore/profiles";
 import { AbortError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
-import { dispatchHttp1, dispatchHttp2 } from "./dispatch.js";
+import { dispatchHttp1, dispatchHttp2, type PooledConnection } from "./dispatch.js";
 import { createPool, type ConnectionPool, type PoolOptions } from "./pool.js";
+import {
+    REQUEST_RESEND_EVENT,
+    classifyResend,
+    errorKindChain,
+    type RequestResendEvent,
+    type ResendBudgetClass,
+    type ResendRetryReason,
+    type WireProtocol,
+} from "./retry.js";
 import {
     applyAcceptEncodingDefault,
     applyHttp1Profile,
@@ -47,6 +56,14 @@ import { systemClock, type Clock, type FetchOptions, type FetchRequestId, type F
 
 /** Default request timeout in milliseconds. */
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+/**
+ * Default for the stale-connection resend opt-in: resending is ON by default,
+ * matching the browser behaviour this implements (Chromium resends
+ * unconditionally; the option exists so a caller can pin the old, surfacing
+ * behaviour for a single request or a whole client).
+ */
+const DEFAULT_RETRY_ON_STALE_CONNECTION = true;
 
 /** Options for {@link createClient}. */
 export interface FetchClientOptions {
@@ -117,6 +134,17 @@ export interface FetchClientOptions {
      */
     readonly clock?: Clock;
     /**
+     * Default stale-connection resend opt-in. When true (the default), a
+     * request that fails on a REUSED connection before ANY response headers —
+     * the keep-alive reuse race — is transparently resent on a fresh
+     * connection with byte-identical bytes, per Chromium's
+     * ShouldResendRequest (net/http/http_network_transaction.cc). See the
+     * "Resending on a stale connection" README section for the full rule
+     * (budgets, the 408 rule, the event). `false` pins the old behaviour:
+     * every failure surfaces, one dial per request.
+     */
+    readonly retryOnStaleConnection?: boolean;
+    /**
      * Test seam: override how the transport for an origin is established.
      * When provided, this is called instead of opening a real TCP transport +
      * TLS handshake. It must return a {@link Transport} that speaks the bytes
@@ -164,6 +192,21 @@ function resolveProxy(options: FetchOptions | undefined, defaults: FetchClientOp
 /** Resolve the effective timeout from options + client defaults. */
 function resolveTimeout(options: FetchOptions | undefined, defaults: FetchClientOptions | undefined): number {
     return options?.timeoutMs ?? defaults?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * Resolve the stale-connection resend opt-in from options + client defaults.
+ * A per-request value REPLACES the client default when present (request wins
+ * when present); absent on both → enabled, the browser behaviour.
+ */
+function resolveRetryOnStaleConnection(options: FetchOptions | undefined, defaults: FetchClientOptions | undefined): boolean {
+    if (options?.retryOnStaleConnection !== undefined) {
+        return options.retryOnStaleConnection;
+    }
+    if (defaults?.retryOnStaleConnection !== undefined) {
+        return defaults.retryOnStaleConnection;
+    }
+    return DEFAULT_RETRY_ON_STALE_CONNECTION;
 }
 
 /** A fallback profile used when no profile id is configured. */
@@ -349,11 +392,26 @@ export function createClient(options?: FetchClientOptions): FetchClient {
         const proxy = resolveProxy(opts, options);
         const profile = profileId === undefined ? undefined : getProfile(profileId);
         const method = opts?.method ?? "GET";
+        // The wire request is built ONCE, before the attempt loop: headers
+        // (profile defaults AND the Cookie header) are computed here and the
+        // SAME map, method and body bytes feed every attempt. Chromium's
+        // resend rebuilds the request from the same data without re-evaluating
+        // cookies (ResetConnectionAndRequestForResend) — so does this: a
+        // resent request is byte-identical, and Set-Cookie is handled only on
+        // the response that is finally returned (storeCookies below).
         const headers = buildHeaders(url, opts, profile, resolvedCompression);
         applyCookies(headers, jar, url);
         const target = originString(url) + requestTarget(url);
+        // Request option wins over client default; absent on both → enabled.
+        const retryOnStaleConnection = resolveRetryOnStaleConnection(opts, options);
+        // Per-request resend budgets (the caps live in retry.ts, named after
+        // Chromium's): connection-error resends are self-limiting through the
+        // reuse precondition but keep the historical cap; the h2
+        // refused-stream class and the 408 rule count their own. Mutable
+        // local — the classifier's ResendBudgetsUsed reads it as readonly.
+        const budgetsUsed = { connectionErrors: 0, refusedStreams: 0, requestTimeouts: 0 };
 
-        let pooledRef: ReturnType<ConnectionPool["getConnection"]> extends Promise<infer R> ? R : never;
+        let pooledRef: PooledConnection | undefined;
         let rejectDispatch: ((err: Error) => void) | undefined;
         let settled = false;
 
@@ -369,14 +427,81 @@ export function createClient(options?: FetchClientOptions): FetchClient {
             rejectDispatch?.(err);
         };
 
-        // The whole-request timeout arms on the resolved Clock (audit #6) —
-        // never a bare setTimeout — so a manual-advance test Clock fires it
-        // at an exact virtual instant. Under the default systemClock this is
-        // the platform's setTimeout: a macrotask that cannot interleave the
-        // microtask continuation below (the settled-guard guarantee).
-        const timeoutTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
-            finishWithError(new FetchTimeoutError(timeoutMs));
-        });
+        // Consume the budget the decision names — one switch so adding a
+        // budget class in retry.ts fails to compile here until counted.
+        const consumeBudget = (budgetClass: ResendBudgetClass): void => {
+            switch (budgetClass) {
+                case "connection-error":
+                    budgetsUsed.connectionErrors += 1;
+                    break;
+                case "refused-stream":
+                    budgetsUsed.refusedStreams += 1;
+                    break;
+                case "request-timeout-408":
+                    budgetsUsed.requestTimeouts += 1;
+                    break;
+                /* istanbul ignore next: unreachable — the cases above are exhaustive over ResendBudgetClass */
+                default:
+                    assertNever(budgetClass);
+            }
+        };
+
+        /**
+         * Emit the ONE documented resend event (see RequestResendEvent):
+         * fetch has no logger — the injected EventProvider is the only
+         * observability surface, so every resend is exactly one frozen event.
+         */
+        const emitResend = (
+            decision: { readonly budgetClass: ResendBudgetClass; readonly reason: ResendRetryReason },
+            attempt: number,
+            protocol: WireProtocol,
+            reused: boolean,
+            responseStarted: boolean,
+            error?: Error,
+        ): void => {
+            const event: RequestResendEvent = Object.freeze({
+                attempt,
+                budgetClass: decision.budgetClass,
+                reason: decision.reason,
+                protocol,
+                connectionReused: reused,
+                responseStarted,
+                method,
+                host: url.host,
+                path: requestTarget(url),
+                errorKinds: error === undefined ? [] : errorKindChain(error),
+            });
+            resolvedEvents.emit(REQUEST_RESEND_EVENT, event);
+        };
+
+        /**
+         * Prepare the next attempt after a resend decision (the bookkeeping
+         * Chromium's ResetConnectionAndRequestForResend does): tear the failed
+         * connection down — the dead transport is never written to again, the
+         * next take goes through pool.getConnection — consume the budget the
+         * decision names, and emit the resend event. Returns false when the
+         * abort signal fired between attempts (an aborted request is never
+         * resent; the dispatch is already settled with AbortError) — the loop
+         * must stop.
+         */
+        const beginResend = (
+            decision: { readonly budgetClass: ResendBudgetClass; readonly reason: ResendRetryReason },
+            attempt: number,
+            protocol: WireProtocol,
+            reused: boolean,
+            responseStarted: boolean,
+            error?: Error,
+        ): boolean => {
+            pool.teardown(url, proxy);
+            pooledRef = undefined;
+            consumeBudget(decision.budgetClass);
+            emitResend(decision, attempt, protocol, reused, responseStarted, error);
+            if (opts?.signal?.aborted === true) {
+                finishWithError(new AbortError("request aborted", { url: target }));
+                return false;
+            }
+            return true;
+        };
 
         const onAbort = (): void => {
             finishWithError(new AbortError("request aborted", { url: target }));
@@ -386,63 +511,176 @@ export function createClient(options?: FetchClientOptions): FetchClient {
         return new Promise<FetchResponse>((resolve, reject) => {
             rejectDispatch = reject;
             if (opts?.signal?.aborted === true) {
-                resolvedClock.clearTimeout(timeoutTimer);
                 opts.signal.removeEventListener("abort", onAbort);
                 finishWithError(new AbortError("request aborted", { url: target }));
                 return;
             }
             void (async (): Promise<void> => {
+                let attemptNumber = 0;
                 try {
-                    const pooled = await pool.getConnection(url, profileId, proxy);
-                    if (settled) {
-                        pool.release(url, proxy);
-                        return;
-                    }
-                    pooledRef = pooled;
-                    let response: FetchResponse;
-                    switch (pooled.protocol) {
-                        case "http1": {
-                            // Thread the profile's header-casing mode through to
-                            // the HTTP/1.1 serializer so impersonated browsers
-                            // emit Title-Cased field names on the wire.
-                            const headerCasing =
-                                profile === undefined
-                                    ? undefined
-                                    : profileHttp1Config(profile).headerCasing;
-                            response = await dispatchHttp1(
-                                pooled.conn,
-                                url,
-                                method,
-                                headers,
-                                opts?.body,
-                                resolvedCompression,
-                                headerCasing,
-                            );
-                            break;
+                    for (;;) {
+                        attemptNumber += 1;
+                        // timeoutMs is PER ATTEMPT: the timer arms here and the
+                        // next loop iteration re-arms it after a resend, so a
+                        // resent request gets a fresh full window (it never
+                        // inherits the failed attempt's remaining budget).
+                        // Arms on the resolved Clock (audit #6) — never a bare
+                        // setTimeout — so a manual-advance test Clock fires it
+                        // at an exact virtual instant.
+                        const attemptTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
+                            finishWithError(new FetchTimeoutError(timeoutMs));
+                        });
+                        // http2 only: flipped by the onResponseHeaders hook the
+                        // moment response HEADERS (incl. a 1xx) are decoded —
+                        // the "no response received" half of Chromium's
+                        // ShouldResendRequest predicate. http1 needs no hook:
+                        // its ConnectionClosedError is only raised before
+                        // complete headers (after headers it is
+                        // ResponseTruncatedError), so the error type already
+                        // encodes it.
+                        let responseStarted = false;
+                        try {
+                            // Sequential by necessity: attempt N+1 starts only
+                            // after attempt N's outcome is classified (the
+                            // resend rule is inherently serial — Chromium's
+                            // STATE_CREATE_STREAM loop is too).
+                            // eslint-disable-next-line no-await-in-loop
+                            const pooled = await pool.getConnection(url, profileId, proxy);
+                            if (settled) {
+                                pool.release(url, proxy);
+                                return;
+                            }
+                            pooledRef = pooled;
+                            let response: FetchResponse;
+                            switch (pooled.protocol) {
+                                case "http1": {
+                                    // Thread the profile's header-casing mode through to
+                                    // the HTTP/1.1 serializer so impersonated browsers
+                                    // emit Title-Cased field names on the wire.
+                                    const headerCasing =
+                                        profile === undefined
+                                            ? undefined
+                                            : profileHttp1Config(profile).headerCasing;
+                                    // The one awaited request of THIS attempt —
+                                    // sequential by necessity (see above).
+                                    // eslint-disable-next-line no-await-in-loop
+                                    response = await dispatchHttp1(
+                                        pooled.conn,
+                                        url,
+                                        method,
+                                        headers,
+                                        opts?.body,
+                                        resolvedCompression,
+                                        headerCasing,
+                                    );
+                                    break;
+                                }
+                                case "http2":
+                                    // The one awaited request of THIS attempt —
+                                    // sequential by necessity (see above).
+                                    // eslint-disable-next-line no-await-in-loop
+                                    response = await dispatchHttp2(
+                                        pooled.conn,
+                                        url,
+                                        method,
+                                        headers,
+                                        opts?.body,
+                                        resolvedCompression,
+                                        // The response-started marker for the
+                                        // resend predicate (dispatch.ts doc).
+                                        () => {
+                                            responseStarted = true;
+                                        },
+                                    );
+                                    break;
+                                /* istanbul ignore next: unreachable — pooled.protocol is "http1" | "http2" */
+                                default:
+                                    assertNever(pooled);
+                            }
+                            // The attempt RESOLVED with a response. Classify it
+                            // — only the 408 rule (a response WAS received, so
+                            // only that explicit rule may resend past this
+                            // point) can send it back through the loop; every
+                            // other status resolves the dispatch.
+                            const resolvedDecision = classifyResend({
+                                optedIn: retryOnStaleConnection,
+                                outcome: {
+                                    protocol: pooled.protocol,
+                                    reused: pooled.reused,
+                                    responseStarted: true,
+                                    error: undefined,
+                                    statusCode: response.status,
+                                },
+                                budgetsUsed,
+                            });
+                            // Only the 408 rule may resend a RESOLVED response
+                            // past this point (every other status resolves).
+                            // Split into two flat ifs so the abort stop and
+                            // the loop continue each stay at one nesting level
+                            // (max-depth) — the flag keeps both reads in sync.
+                            const resolvedResend = resolvedDecision.action === "resend" ? resolvedDecision : undefined;
+                            if (resolvedResend !== undefined && !beginResend(resolvedResend, attemptNumber, pooled.protocol, pooled.reused, true)) {
+                                // Aborted between attempts — the dispatch is
+                                // already settled with AbortError.
+                                return;
+                            }
+                            if (resolvedResend !== undefined) {
+                                continue;
+                            }
+                            storeCookies(jar, response, url);
+                            // Unreachable: once dispatch resolves, this continuation runs
+                            // as a single microtask through storeCookies + the check +
+                            // resolve, so a timeout/abort (macrotask) cannot interleave
+                            // and flip `settled` before we reach here.
+                            /* istanbul ignore if */
+                            if (settled) {
+                                return;
+                            }
+                            settled = true;
+                            pool.release(url, proxy);
+                            resolve(response);
+                            return;
+                        } catch (rawError) {
+                            // A timeout or abort settled the OUTER promise via
+                            // finishWithError without rejecting this attempt,
+                            // so anything arriving here is a real attempt
+                            // failure. pooledRef is undefined here only when
+                            // the take itself failed (a fresh dial never got a
+                            // connection to name) — those are establishment
+                            // errors (DNS/connect/proxy) and never resent.
+                            if (settled) {
+                                return;
+                            }
+                            const failedProtocol: WireProtocol = pooledRef?.protocol ?? "http1";
+                            const failedReused: boolean = pooledRef?.reused ?? false;
+                            const error = rawError instanceof Error ? rawError : new Error(String(rawError));
+                            // Classify the RAW error — the typed http1/http2
+                            // classes — before ensureFetchError can wrap it.
+                            const decision = classifyResend({
+                                optedIn: retryOnStaleConnection,
+                                outcome: {
+                                    protocol: failedProtocol,
+                                    reused: failedReused,
+                                    responseStarted,
+                                    error,
+                                    statusCode: undefined,
+                                },
+                                budgetsUsed,
+                            });
+                            if (decision.action !== "resend") {
+                                finishWithError(ensureFetchError(rawError, { url: target }));
+                                return;
+                            }
+                            const proceed = beginResend(decision, attemptNumber, failedProtocol, failedReused, responseStarted, error);
+                            if (!proceed) {
+                                return;
+                            }
+                            continue;
+                        } finally {
+                            resolvedClock.clearTimeout(attemptTimer);
                         }
-                        case "http2":
-                            response = await dispatchHttp2(pooled.conn, url, method, headers, opts?.body, resolvedCompression);
-                            break;
-                        /* istanbul ignore next: unreachable — pooled.protocol is "http1" | "http2" */
-                        default:
-                            assertNever(pooled);
                     }
-                    storeCookies(jar, response, url);
-                    // Unreachable: once dispatch resolves, this continuation runs
-                    // as a single microtask through storeCookies + the check +
-                    // resolve, so a timeout/abort (macrotask) cannot interleave
-                    // and flip `settled` before we reach here.
-                    /* istanbul ignore if */
-                    if (settled) {
-                        return;
-                    }
-                    settled = true;
-                    pool.release(url, proxy);
-                    resolve(response);
-                } catch (err) {
-                    finishWithError(ensureFetchError(err, { url: target }));
                 } finally {
-                    resolvedClock.clearTimeout(timeoutTimer);
                     opts?.signal?.removeEventListener("abort", onAbort);
                 }
             })();

@@ -17,6 +17,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
+import { ResponseTruncatedError } from "@browsercore/http1";
 import type { Transport, TransportId, TransportState } from "@browsercore/transport";
 import type { BrowserProfile, ProfileId } from "@browsercore/profiles";
 import type { ProxyConfig } from "@browsercore/proxy";
@@ -585,18 +586,45 @@ describe("client — transparent recovery on server-closed pooled connections", 
         }
     });
 
-    it("surfaces the error when data was already exchanged, and the following request succeeds", async () => {
+    it("resends transparently when a REUSED connection dies mid-request before any response (browser behaviour), and the next request reuses the new connection", async () => {
         // The connection dies MID-REQUEST — request bytes went out, no answer
-        // ever comes — past the point where a redial could be transparent.
-        const { client, dials, servers, clientTransports } = makeClient((req) =>
-            req.url === "/two" ? undefined : ok(),
-        );
+        // ever comes. This test previously asserted the OPPOSITE contract
+        // ("The error MUST surface (no band-aid retry of the request flow)").
+        // That encoded an earlier deliberate decision which Chromium
+        // contradicts: HttpNetworkTransaction::ShouldResendRequest
+        // (net/http/http_network_transaction.cc, Chromium 140.0.7339.100) —
+        //
+        //   bool connection_is_proven = stream_->IsConnectionReused();
+        //   bool has_received_headers = GetResponseHeaders() != nullptr;
+        //   // NOTE: we resend a request only if we reused a keep-alive connection.
+        //   return connection_is_proven && !has_received_headers;
+        //
+        // — resends exactly this case: REUSED connection, no response headers
+        // received, connection-class failure (ERR_CONNECTION_CLOSED). This is
+        // the browser's specified behaviour, implemented in dispatch (src/retry.ts
+        // classifies; client.ts loops) and BOUNDED by the reused/no-response
+        // predicate — it is not a band-aid: a failure on a FRESH connection or
+        // after response headers still surfaces (asserted by the two tests
+        // below), and the resend consumes budgets + emits an event (see
+        // tests/stale-connection-retry*.test.ts).
+        let twoRequestsSeen = 0;
+        const { client, dials, servers, clientTransports } = makeClient((req) => {
+            if (req.url === "/two") {
+                twoRequestsSeen += 1;
+                // Die only on the FIRST attempt (on the reused connection);
+                // the resent attempt lands on a fresh server and succeeds.
+                return twoRequestsSeen === 1 ? undefined : ok();
+            }
+            return ok();
+        });
         try {
             const first = await client.fetch("http://example.com/one");
             expect(first.status).toBe(200);
 
             const second = client.fetch("http://example.com/two");
-            // The request bytes reached the server (data already exchanged).
+            // The request bytes reached the reused connection (data already
+            // exchanged — yet Chromium still resends, because no RESPONSE
+            // header had arrived).
             await servers[0]?.waitForRequests(2);
             // Flush a macrotask so the protocol layer has registered its read
             // — matching a real FIN, which always arrives in its own
@@ -604,12 +632,74 @@ describe("client — transparent recovery on server-closed pooled connections", 
             await new Promise((resolve) => setTimeout(resolve, 0));
             clientTransports[0]?.remoteClose();
 
-            // The error MUST surface (no band-aid retry of the request flow).
-            await expect(second).rejects.toThrow(FetchError);
-            // The dead entry was evicted; the next request dials fresh and succeeds.
+            // Browser behaviour: the request is resent on a fresh connection
+            // and SUCCEEDS transparently.
+            const response = await second;
+            expect(response.status).toBe(200);
+            // Dial 1 served /one and the failed /two attempt; dial 2 served
+            // the resent /two. Exactly one transparent redial.
+            expect(dials).toHaveLength(2);
+
+            // The resent request released dial 2 to the pool: the next
+            // request reuses it — no third dial.
             const third = await client.fetch("http://example.com/three");
             expect(third.status).toBe(200);
             expect(dials).toHaveLength(2);
+        } finally {
+            await client.close();
+        }
+    });
+
+    it("still surfaces the error when a FRESH connection dies mid-request (no resend off a fresh dial)", async () => {
+        // Chromium's reuse precondition: ShouldResendRequest requires
+        // stream_->IsConnectionReused() — a connection dialed FOR this request
+        // that dies before responding is a real failure and must surface.
+        const { client, dials, servers, clientTransports } = makeClient((req) =>
+            req.url === "/one" ? undefined : ok(),
+        );
+        try {
+            const first = client.fetch("http://example.com/one");
+            await servers[0]?.waitForRequests(1);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            clientTransports[0]?.remoteClose();
+
+            await expect(first).rejects.toThrow(FetchError);
+            // One dial — no second attempt was made.
+            expect(dials).toHaveLength(1);
+        } finally {
+            await client.close();
+        }
+    });
+
+    it("still surfaces ResponseTruncatedError when the connection dies AFTER response headers", async () => {
+        // has_received_headers flips GetResponseHeaders() != nullptr: once
+        // headers were received, Chromium never resends (a truncated body is
+        // corruption that must be visible, not masked by a retry).
+        const { client, dials, servers, clientTransports } = makeClient((req) =>
+            req.url === "/two"
+                ? // Headers complete, content-length promises more than the
+                  // body delivers — the response HAS started.
+                  { status: 200, statusText: "OK", headers: { "content-length": "100" }, body: "ok" }
+                : ok(),
+        );
+        try {
+            const first = await client.fetch("http://example.com/one");
+            expect(first.status).toBe(200);
+
+            const second = client.fetch("http://example.com/two");
+            await servers[0]?.waitForRequests(2);
+            // The truncated response arrived; give the parser a macrotask to
+            // consume the headers, then the server drops the socket.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            clientTransports[0]?.remoteClose();
+
+            // The typed http1 error surfaces, wrapped by fetch's
+            // ensureFetchError boundary as every http1 failure is (cause chain).
+            const outcome = await second.catch((e: unknown) => e);
+            expect(outcome).toBeInstanceOf(FetchError);
+            expect((outcome as FetchError).cause).toBeInstanceOf(ResponseTruncatedError);
+            // No resend: still the single dial /one and /two shared.
+            expect(dials).toHaveLength(1);
         } finally {
             await client.close();
         }

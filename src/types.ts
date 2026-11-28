@@ -59,6 +59,16 @@ export interface FetchOptions {
      * default; when absent, the client default applies.
      */
     readonly proxy?: ProxyConfig;
+    /**
+     * Stale-connection resend opt-in for THIS request. When present it wins
+     * over the client-level `retryOnStaleConnection`; when absent the client
+     * default applies (enabled). True (the default): a request that fails on
+     * a REUSED connection before any response headers is transparently
+     * resent on a fresh connection with byte-identical bytes — Chromium's
+     * ShouldResendRequest behaviour. False: every failure surfaces, one dial
+     * per request.
+     */
+    readonly retryOnStaleConnection?: boolean;
     /** Abort signal — cancels the request when triggered. */
     readonly signal?: AbortSignal;
 }

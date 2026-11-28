@@ -30,7 +30,7 @@ import {
     type HttpMethod,
     type HttpRequest,
 } from "@browsercore/http1";
-import { connectHttp2, type Http2Connection, type Http2Options } from "@browsercore/http2";
+import { connectHttp2, type Http2Connection, type Http2Options, type OnResponseHeaders } from "@browsercore/http2";
 import type { BrowserProfile } from "@browsercore/profiles";
 import { FetchError, wrapProxyError } from "./errors.js";
 import { InternalEventEmitter } from "./internal-emitter.js";
@@ -77,6 +77,17 @@ function asHttpMethod(method: string): HttpMethod {
  * factory path. The pool consults it for liveness at handout (a dead TLS
  * stream must never be handed out, matching browsers' socket-liveness check)
  * and watches its `close` event to evict entries that die while idle.
+ *
+ * `reused` is the stale-connection-resend signal (Chromium's
+ * `stream_->IsConnectionReused()`, net/http/http_network_transaction.cc):
+ * false for a connection dialed for the current take, true once the pool
+ * hands out an entry that was already in the pool — i.e. a keep-alive
+ * connection a previous request released. It is the connection's OWN history
+ * (exactly how Chromium models it: stream state, not transaction state), so
+ * it lives here rather than in a wrapper — that keeps connection identity
+ * stable for callers holding the reference across takes. The field is
+ * monotonic false → true and the pool is its only writer; `reused` is
+ * deliberately the one mutable field on this type for that reason.
  */
 export type PooledConnection =
     | {
@@ -84,12 +95,14 @@ export type PooledConnection =
           readonly id: Http1ConnectionId;
           readonly conn: Http1Connection;
           readonly transport: Transport;
+          reused: boolean;
       }
     | {
           readonly protocol: "http2";
           readonly id: string;
           readonly conn: Http2Connection;
           readonly transport: Transport;
+          reused: boolean;
       };
 
 /** Dispatch a request over an HTTP/1.1 connection. */
@@ -147,7 +160,18 @@ export async function dispatchHttp1(
     );
 }
 
-/** Dispatch a request over an HTTP/2 connection. */
+/**
+ * Dispatch a request over an HTTP/2 connection.
+ *
+ * `onResponseHeaders` is the stale-connection-resend signal's http2 half
+ * (http2 0.2.17): it fires exactly once when the stream has decoded its
+ * response HEADERS — including an informational 1xx — which is the point
+ * Chromium's `HasReceivedResponse()` marks. The dispatch loop passes a hook
+ * that records "response started"; a request that rejects with the flag still
+ * false died before any response and MAY qualify for a transparent resend,
+ * one that rejects (or dies) after it must surface. Omitting the hook is zero
+ * behaviour change.
+ */
 export async function dispatchHttp2(
     conn: Http2Connection,
     url: ParsedUrl,
@@ -155,6 +179,7 @@ export async function dispatchHttp2(
     headers: Map<string, string>,
     body: Uint8Array | string | undefined,
     compression: CompressionProvider | undefined,
+    onResponseHeaders?: OnResponseHeaders,
 ): Promise<FetchResponse> {
     const wireHeaders = new Map(headers);
     if (!wireHeaders.has(":method")) {
@@ -180,6 +205,8 @@ export async function dispatchHttp2(
     // a caller-supplied `host` — the spec forbids the header on this protocol,
     // not just our auto-generated copy of it.
     wireHeaders.delete("host");
+    // The conditional spread keeps `onResponseHeaders` absent (not undefined)
+    // when no hook was supplied — required under exactOptionalPropertyTypes.
     const response = await conn.request({
         method,
         scheme: url.scheme,
@@ -187,6 +214,7 @@ export async function dispatchHttp2(
         path: requestTarget(url),
         headers: wireHeaders,
         body: typeof body === "string" ? new TextEncoder().encode(body) : body,
+        ...(onResponseHeaders === undefined ? {} : { onResponseHeaders }),
     });
     // HTTP/2 does not touch content-encoding, so the body arrives still
     // compressed — decompress it here using the response's `content-encoding`.
@@ -267,7 +295,8 @@ export async function establishConnection(
         const conn = await connectHttp2(h2options);
         // Settings are seeded into the connection preface via initialSettings
         // above; they cannot be mutated post-connect (see profile.ts).
-        return { protocol: "http2", id: conn.id, conn, transport: httpTransport };
+        // reused starts false — a freshly dialed connection, by definition.
+        return { protocol: "http2", id: conn.id, conn, transport: httpTransport, reused: false };
     }
     // Default to HTTP/1.1 when ALPN is missing or selects http/1.1.
     // Thread the compression provider as the decompression backend: the
@@ -281,7 +310,8 @@ export async function establishConnection(
     // The EFFECTIVE transport is the TLS adapter (see PooledConnection doc):
     // its state tracks the TLS stream, which can die without any TCP-level
     // close on the raw dial below.
-    return { protocol: "http1", id: conn.id, conn, transport: httpTransport };
+    // reused starts false — a freshly dialed connection, by definition.
+    return { protocol: "http1", id: conn.id, conn, transport: httpTransport, reused: false };
 }
 
 /**
@@ -307,7 +337,8 @@ export async function establishHttp1OverTransport(
     });
     // Plain-http/seam effective transport IS this transport (no TLS layer in
     // between — see PooledConnection doc).
-    return { protocol: "http1", id: conn.id, conn, transport };
+    // reused starts false — a freshly dialed connection, by definition.
+    return { protocol: "http1", id: conn.id, conn, transport, reused: false };
 }
 
 /**
