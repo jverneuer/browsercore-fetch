@@ -19,6 +19,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { runInNewContext } from "node:vm";
 import type {
     ConnectOptions,
     CryptoProvider,
@@ -435,6 +436,42 @@ describe("trustAnchors — createClient validation", () => {
             expect((err as FetchConfigError).details["index"]).toBe(0);
             expect((err as FetchConfigError).message).toContain("must be a Uint8Array");
         }
+    });
+
+    it("a cross-realm Uint8Array is ACCEPTED (structural check, not instanceof)", async () => {
+        // A Uint8Array built in another VM realm fails `instanceof` against
+        // this realm's constructor — the boundary check must be structural,
+        // or a sandboxed bundle's VALID DER anchor would be misrejected.
+        const crossRealm = runInNewContext("new Uint8Array([0x30, 0x82, 0x01, 0x0a])") as Uint8Array;
+        expect(crossRealm).not.toBeInstanceOf(Uint8Array); // the realm gap is real
+        const client = makeClient({ trustAnchors: [crossRealm] });
+        await fetchOnce(client);
+        const received = tlsCallOptions(0)["trustAnchors"] as readonly Uint8Array[];
+        // What connectTls receives is a frozen copy of THIS realm's plain
+        // Uint8Array with identical bytes.
+        expect(received).toEqual([new Uint8Array([0x30, 0x82, 0x01, 0x0a])]);
+        expect(received[0]).toBeInstanceOf(Uint8Array);
+        expect(Object.isFrozen(received)).toBe(true);
+    });
+
+    it("a Uint16Array entry is rejected with the typed error (a PEM mis-decode, not DER)", () => {
+        // Two-byte elements: almost certainly a caller that decoded PEM into
+        // the wrong width — reject at the boundary with the typed error.
+        const wrongWidth = new Uint16Array([0x8230, 0x0a01]) as unknown as Uint8Array;
+        expect(() => makeClient({ trustAnchors: [wrongWidth] })).toThrow(FetchConfigError);
+        try {
+            makeClient({ trustAnchors: [wrongWidth] });
+            expect.unreachable("createClient should have thrown");
+        } catch (err) {
+            expect((err as FetchConfigError).details["index"]).toBe(0);
+        }
+    });
+
+    it("a DataView entry is rejected with the typed error (no element size)", () => {
+        // ArrayBuffer.isView(dataView) is true but BYTES_PER_ELEMENT is
+        // undefined — a view over bytes is not byte-array DER.
+        const view = new DataView(new ArrayBuffer(4)) as unknown as Uint8Array;
+        expect(() => makeClient({ trustAnchors: [view] })).toThrow(FetchConfigError);
     });
 });
 

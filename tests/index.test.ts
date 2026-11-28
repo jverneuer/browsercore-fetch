@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { fetch, FetchError, createClient } from "../src/index.js";
 import {
+    FetchConfigError,
+    FetchProxyError,
     FetchTimeoutError,
     ProtocolError,
     RedirectError,
@@ -28,6 +30,8 @@ describe("fetch convenience — public re-exports", () => {
         expect(typeof createClient).toBe("function");
         expect(typeof fetch).toBe("function");
         expect(FetchError).toBeDefined();
+        expect(FetchConfigError).toBeDefined();
+        expect(FetchProxyError).toBeDefined();
         expect(FetchTimeoutError).toBeDefined();
         expect(ProtocolError).toBeDefined();
         expect(RedirectError).toBeDefined();

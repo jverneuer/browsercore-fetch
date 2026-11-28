@@ -148,10 +148,11 @@ export interface FetchClientOptions {
      * Opt-in certificate chain verification: raw DER-encoded trust-anchor
      * (root) certificates. Present and non-empty → EVERY TLS connection this
      * client makes (direct or proxied — TLS always terminates at the origin)
-     * is verified against them in addition to the hostname check: chain
-     * building, signature chain, intermediate CA (basicConstraints) flags and
-     * validity, per @browsercore/tls's `verifyChain`. Absent or empty →
-     * hostname-only, exactly the historical behaviour; the default is
+     * has its chain built to one of the anchors and validated according to
+     * @browsercore/tls's certificate-validation rules (see the "Certificate
+     * chain validation" section of that package's README for the exact
+     * checks and limitations), in addition to the hostname check. Absent or
+     * empty → hostname-only, exactly the historical behaviour; the default is
      * deliberately unchanged so consumers behind TLS-inspecting proxies or
      * private CAs are unaffected unless they opt in.
      *
@@ -216,30 +217,45 @@ function resolveTimeout(options: FetchOptions | undefined, defaults: FetchClient
 }
 
 /**
+ * Whether a value is a one-byte-per-element view over bytes — the shape raw
+ * DER can honestly arrive in. Structural, NOT `instanceof`: a `Uint8Array`
+ * created in another VM realm (a sandboxed bundle, a worker context) fails
+ * `instanceof` against this realm's constructor, so a VALID DER anchor would
+ * be misrejected. Anything view-shaped but not one byte per element is almost
+ * certainly a PEM mis-decode (`Uint16Array`) or the wrong object
+ * (`DataView` — no `BYTES_PER_ELEMENT`) and is rejected with the typed error.
+ */
+function isByteView(value: unknown): value is Uint8Array {
+    return ArrayBuffer.isView(value) && (value as ArrayBufferView & { readonly BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT === 1;
+}
+
+/**
  * Normalize + validate the opt-in trust anchors ONCE, at client creation.
  *
  * Absent or empty → `undefined`, so nothing anchor-shaped reaches the pool or
  * the TLS layer and a verification-off connection passes tls the exact
  * options object it always did. Entries are validated defensively at this
- * boundary — options come from callers, and a non-`Uint8Array` entry or an
+ * boundary — options come from callers, and a non-byte-view entry or an
  * empty DER buffer can never build a chain — raising `FetchConfigError` HERE
  * (early, at the misconfiguration's call site) instead of failing one TLS
  * handshake on some later connection. The returned value is a frozen deep
- * copy: the caller keeps ownership of their array and buffers, and mutating
- * them after createClient must not change what later connections verify.
+ * copy (each entry copied into THIS realm's plain `Uint8Array`, so a
+ * cross-realm input is normalized too): the caller keeps ownership of their
+ * array and buffers, and mutating them after createClient must not change
+ * what later connections verify.
  */
 function resolveTrustAnchors(anchors: readonly Uint8Array[] | undefined): readonly Uint8Array[] | undefined {
     if (anchors === undefined || anchors.length === 0) {
         return undefined;
     }
-    for (const [index, der] of anchors.entries()) {
-        if (!(der instanceof Uint8Array)) {
+    for (const [index, entry] of anchors.entries()) {
+        if (!isByteView(entry)) {
             throw new FetchConfigError(
                 `trustAnchors[${index}] must be a Uint8Array of raw DER-encoded certificate bytes`,
                 { details: { index } },
             );
         }
-        if (der.length === 0) {
+        if (entry.length === 0) {
             throw new FetchConfigError(
                 `trustAnchors[${index}] is empty — pass raw DER-encoded root certificates (e.g. via @browsercore/tls pemToDer)`,
                 { details: { index } },

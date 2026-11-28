@@ -220,32 +220,30 @@ const r = await client.fetch("https://example.com", {
 
 ### Certificate verification (opt-in trust anchors)
 
-By default the TLS layer checks only that the leaf certificate matches the
-hostname. Full chain-of-trust verification is OPT-IN via
-`FetchClientOptions.trustAnchors` — raw DER-encoded trust-anchor (root)
-certificates. When present and non-empty, EVERY TLS connection the client
-makes — direct or proxied (TLS always terminates at the origin, never at the
-proxy) — is verified against those anchors IN ADDITION to the hostname check.
+`FetchClientOptions.trustAnchors` opts in to certificate chain verification
+with raw DER-encoded trust-anchor (root) certificates. When present and
+non-empty, EVERY TLS connection the client makes — direct or proxied (TLS
+always terminates at the origin, never at the proxy) — is verified against
+those anchors IN ADDITION to the hostname check.
 
+- **Without `trustAnchors`, only the hostname check runs.** Absent or empty →
+  hostname-only, the historical behaviour; the default is deliberately
+  unchanged (verification on by default would break consumers behind
+  TLS-inspecting proxies or talking to private CAs).
+- **With `trustAnchors`, the server's chain is built to one of the anchors
+  and validated according to the @browsercore/tls certificate-validation
+  rules** — see the "Certificate chain validation" section of that package's
+  README for the exact checks and their current limitations. The one
+  limitation stable across this whole stack: there is NO revocation checking
+  (no CRL, no OCSP) anywhere.
 - **Anchors are copied + frozen at `createClient`**: mutating the caller's
   array or buffers afterwards never changes what later connections verify.
-- **Validation is eager**: each entry must be a non-empty `Uint8Array` of raw
-  DER bytes; violations raise `FetchConfigError` at `createClient`, never a
-  per-connection error.
+- **Validation is eager**: each entry must be a non-empty byte view (a
+  `Uint8Array`; any one-byte-per-element view, e.g. a `Buffer` or a
+  cross-realm `Uint8Array`, is accepted) of raw DER bytes; violations raise
+  `FetchConfigError` at `createClient`, never a per-connection error.
 - **Failure surfacing**: a failed verification raises the existing
-  `FetchError` with the TLS error (`TlsHandshakeError`, phase `certificate`)
-  intact on `cause` — hostname mismatch, root not in the anchors, a missing
-  basicConstraints `cA`, an expired certificate, and so on.
-- **What is checked** is exactly `@browsercore/tls`'s certificate validation
-  (see the certificate-validation notes in its README): every certificate's
-  `notBefore`/`notAfter` validity window, the basicConstraints `cA` flag on
-  every intermediate, the signature chain (each certificate signed by the
-  next), the root's SPKI matching one of the anchors, and the RFC 6125
-  hostname check. NOT checked: revocation (CRL/OCSP), name constraints, and
-  path-length limits.
-- **Default unchanged**: absent or empty → hostname-only, the historical
-  behaviour. This is deliberate — verification on by default would break
-  consumers behind TLS-inspecting proxies or talking to private CAs.
+  `FetchError` with the underlying TLS error intact on `cause`.
 - **Client-level only**: a per-request override would need its own
   connection-pool key, so there is deliberately no per-request option —
   create a second client instead.

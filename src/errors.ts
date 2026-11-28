@@ -58,7 +58,15 @@ export class FetchError extends Error {
 export class FetchConfigError extends FetchError {
     public override readonly kind = "FetchConfigError" as const;
 
-    constructor(message: string, options?: { details?: FetchErrorDetails }) {
+    constructor(
+        message: string,
+        options?: {
+            details?: FetchErrorDetails;
+            cause?: Error;
+            url?: string;
+            requestId?: FetchRequestId;
+        },
+    ) {
         super(message, options);
         this.name = "FetchConfigError";
     }
