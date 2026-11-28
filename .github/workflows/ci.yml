@@ -16,6 +16,7 @@ jobs:
       node-version: '26'
       deploy-pages: true
     permissions:
+      actions: write
       contents: write
       id-token: write
       pages: write
