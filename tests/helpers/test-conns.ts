@@ -19,10 +19,34 @@ import type {
     Http2ConnectionId,
     Http2Response,
 } from "@browsercore/http2";
+import type { Transport, TransportId, TransportState } from "@browsercore/transport";
 import type { PooledConnection } from "../../src/dispatch.js";
 
 /** Callback fired when the fake connection is closed. */
 export type OnFakeClose = () => Promise<void> | void;
+
+/**
+ * A minimal always-open Transport stand-in for the pooled entry's EFFECTIVE
+ * transport (the pool reads its `state` at handout and watches its `close`
+ * event). Never written to or read from by these tests.
+ */
+function fakeTransport(): Transport {
+    const fake: Transport = {
+        id: "fake-effective-transport" as TransportId,
+        state: { state: "open" } as TransportState,
+        on: () => {},
+        once: () => {},
+        off: () => {},
+        removeListener: () => {},
+        emit: () => false,
+        listenerCount: () => 0,
+        removeAllListeners: () => {},
+        write: () => Promise.resolve(),
+        read: () => new Promise<Uint8Array>(() => {}),
+        close: () => Promise.resolve(),
+    };
+    return fake;
+}
 
 /** Build a minimal {@link Http1Connection} whose close() delegates to `onClose`. */
 export function fakeHttp1Conn(id: string, onClose: OnFakeClose = () => {}): Http1Connection {
@@ -60,10 +84,20 @@ export function fakeHttp2Conn(id: string, onClose: OnFakeClose = () => {}): Http
 
 /** Build an http/1.1 {@link PooledConnection} around {@link fakeHttp1Conn}. */
 export function pooledHttp1(id: string, onClose?: OnFakeClose): PooledConnection {
-    return { protocol: "http1", id: id as Http1ConnectionId, conn: fakeHttp1Conn(id, onClose) };
+    return {
+        protocol: "http1",
+        id: id as Http1ConnectionId,
+        conn: fakeHttp1Conn(id, onClose),
+        transport: fakeTransport(),
+    };
 }
 
 /** Build an http/2 {@link PooledConnection} around {@link fakeHttp2Conn}. */
 export function pooledHttp2(id: string, onClose?: OnFakeClose): PooledConnection {
-    return { protocol: "http2", id, conn: fakeHttp2Conn(id, onClose) };
+    return {
+        protocol: "http2",
+        id,
+        conn: fakeHttp2Conn(id, onClose),
+        transport: fakeTransport(),
+    };
 }

@@ -31,6 +31,33 @@
  *   event, in order, exactly once. `read()` callers in this mode are served
  *   from the adapter's own queue/waiters, never by racing the pump.
  *
+ * ## Terminal event contract
+ *
+ * The adapter's terminal sequence on its private bus mirrors a TCP socket's
+ * (TcpTransport always ends with `emit("close", hadError)`):
+ *
+ * - `"error"` is emitted **at most once** — the first of {a forwarded TLS
+ *   `"error"`, a pump read failure} wins, everything later is suppressed.
+ * - `"close"` is emitted **exactly once, always last**, so push consumers
+ *   (HTTP/1.1 listens for `"data"`/`"close"` only — it never hears `"error"`)
+ *   and the connection pool reliably observe the end of the stream. The pump's
+ *   own failure emits `"error"` (unless a forwarded `"error"` already
+ *   delivered the failure) and then always its own `"close"` with
+ *   `hadError = true` — this is what unblocks an HTTP/1.1 request that is
+ *   still waiting for its response when the TLS connection dies silently
+ *   (a `tls.read()` rejection does NOT make the TLS connection emit anything;
+ *   see the terminal-state machine below). A `"close"` forwarded by the TLS
+ *   connection after the pump-failure pair is suppressed as a duplicate — in
+ *   real stacks a forwarded close often follows the failure (server FIN after
+ *   a fatal alert), which is exactly the TcpTransport shape; the adapter's
+ *   sequence is complete by then, so the forwarded event is the duplicate.
+ * - A `"close"` forwarded FIRST (local `close()`, clean peer close) is the one
+ *   `"close"`; a pump rejection afterwards emits nothing further.
+ *
+ * The sequence is enforced by an explicit three-state machine ({@link
+ * AdapterTerminal}: open → errored? → closed) — invalid sequences (two
+ * errors, two closes, close-before-error ordering) are unrepresentable.
+ *
  * ## Private event bus
  *
  * The adapter satisfies the {@link Transport} surface via a **private**
@@ -74,6 +101,18 @@ interface ReadWaiter {
 }
 
 /**
+ * Terminal lifecycle of the adapter's event surface (see the file-header
+ * contract). The discriminator makes every invalid sequence unrepresentable:
+ * `"error"` can only ever be emitted on the open → errored or open → closed
+ * transition, `"close"` only on a transition INTO `closed`, and `closed` has
+ * no outgoing emissions.
+ */
+type AdapterTerminal =
+    | { readonly kind: "open" }
+    | { readonly kind: "errored" }
+    | { readonly kind: "closed" };
+
+/**
  * Adapt a {@link TlsConnection} to the {@link Transport} interface the HTTP
  * layers expect. The adapter owns a private event bus (see file header) and a
  * single-reader pump so that both the push-driven (http1) and pull-driven
@@ -113,50 +152,27 @@ export class TlsTransportAdapter implements Transport {
     private pumpRunning = false;
 
     /**
-     * True once a pump read() has rejected. WHY permanent: a rejected TLS read
-     * means the record stream is broken mid-framing (decrypt failure, remote
-     * close mid-record, invalid record type) — the byte offset into the stream
-     * is unknown, so re-pumping could only deliver corrupt frames. The pump
-     * never restarts on its own; buffered chunks stay available to `read()`.
+     * The terminal-event machine (see the file-header contract). Every event
+     * emission in the class is gated through {@link handleForwardedError},
+     * {@link handleForwardedClose}, or {@link handlePumpFailure}, which are
+     * the only mutators. WHY no separate pump-dead flag: a pump failure always
+     * drives this machine into `"closed"`, so the machine already forbids a
+     * pump restart after a failure.
      */
-    private pumpDead = false;
-
-    /**
-     * True once a terminal outcome ("close" or "error") has reached adapter
-     * listeners. WHY: a `tls.read()` rejection can occur WITHOUT the TLS
-     * connection emitting "error"/"close" (e.g. the underlying transport dies
-     * mid-record — the TLS read chain rejects but never transitions state or
-     * emits), so the pump must emit "error" itself; when a forwarded event
-     * arrives afterwards (or the pump failure follows an already-forwarded
-     * one), this flag suppresses the duplicate so listeners observe exactly
-     * one terminal outcome.
-     */
-    private terminalDelivered = false;
+    private terminal: AdapterTerminal = { kind: "open" };
 
     public constructor(tls: TlsConnection) {
         this.id = createId("tls") as TransportId;
         this.tls = tls;
         // Forward close/error from the TLS connection onto the adapter's
-        // PRIVATE emitter — never the shared injected bus. The terminal flag
-        // deduplicates against the pump's own failure emission (see field doc).
+        // PRIVATE emitter — never the shared injected bus — through the
+        // terminal machine, which deduplicates against the pump's own failure
+        // sequence (see file header).
         this.tls.on("close", () => {
-            this.terminalDelivered = true;
-            // Wake pending read() callers before announcing the close —
-            // TcpTransport's close handler rejects the pending read first too,
-            // so no consumer is left hanging on a dead stream.
-            this.rejectReadWaiters(new FetchError("TLS transport closed while a read was pending"));
-            this.internalEmitter.emit("close", false);
+            this.handleForwardedClose();
         });
         this.tls.on("error", (err: unknown) => {
-            // Exactly one terminal "error" ever reaches listeners: the first
-            // of {forwarded TLS error, pump read failure} wins, the second is
-            // suppressed.
-            if (this.terminalDelivered) {
-                return;
-            }
-            this.terminalDelivered = true;
-            this.internalEmitter.emit("error", err);
-            this.rejectReadWaiters(err);
+            this.handleForwardedError(err);
         });
     }
 
@@ -312,7 +328,12 @@ export class TlsTransportAdapter implements Transport {
      * handshaking) neither starts the pump nor throws.
      */
     private maybeStartPump(): void {
-        if (this.pumpRunning || this.pumpDead) {
+        // A terminal sequence that already started (forwarded error/close, or
+        // a pump failure — which always lands the machine in "closed") means
+        // the pump must never restart: a broken record stream cannot be
+        // re-pumped, and events after the terminal pair would violate the
+        // contract.
+        if (this.pumpRunning || this.terminal.kind !== "open") {
             return;
         }
         if (this.tls.state.state !== "open") {
@@ -419,18 +440,86 @@ export class TlsTransportAdapter implements Transport {
     }
 
     /**
-     * Terminal pump failure: stop for good, wake pending read() callers, and
-     * deliver exactly one terminal "error" — suppressed when a forwarded
-     * "close"/"error" already reached listeners (or arrives later; the
-     * constructor's forwarding checks the same flag).
+     * Forwarded TLS "error": deliver it only if it is the FIRST error of the
+     * terminal sequence (machine in `"open"`); anything else is a duplicate or
+     * post-close noise and is suppressed. The machine parks in `"errored"`
+     * until a `"close"` completes the sequence — the pump keeps running
+     * (a TLS alert does not reject read()), and the pump's own failure later
+     * still contributes the mandatory `"close"`.
+     */
+    private handleForwardedError(err: unknown): void {
+        switch (this.terminal.kind) {
+            case "open":
+                this.terminal = { kind: "errored" };
+                this.internalEmitter.emit("error", err);
+                this.rejectReadWaiters(err);
+                break;
+            case "errored":
+            case "closed":
+                // At most one "error" ever reaches listeners.
+                return;
+            default:
+                return assertNever(this.terminal);
+        }
+    }
+
+    /**
+     * Forwarded TLS "close": it is the sequence's one "close" unless the
+     * machine already delivered one — which happens after a pump failure
+     * (the pump emits error + its own close, and real stacks commonly forward
+     * a close right after; the TcpTransport shape) or after an earlier
+     * forwarded close. Exactly one "close", always last.
+     */
+    private handleForwardedClose(): void {
+        switch (this.terminal.kind) {
+            case "open":
+            case "errored":
+                this.terminal = { kind: "closed" };
+                // Wake pending read() callers before announcing the close —
+                // TcpTransport's close handler rejects the pending read first
+                // too, so no consumer is left hanging on a dead stream.
+                this.rejectReadWaiters(new FetchError("TLS transport closed while a read was pending"));
+                this.internalEmitter.emit("close", false);
+                break;
+            case "closed":
+                // Never a second "close".
+                return;
+            default:
+                return assertNever(this.terminal);
+        }
+    }
+
+    /**
+     * Terminal pump failure: stop the pump for good, wake pending read()
+     * callers, and complete the terminal sequence — "error" first unless a
+     * forwarded "error" already delivered the failure, then ALWAYS this
+     * adapter's own "close" with hadError = true. That closing event is what
+     * unblocks push consumers (HTTP/1.1 wakes its pending response read on
+     * "close" — it never listens for "error") when the TLS connection dies
+     * silently, i.e. when tls.read() rejects without the TLS connection
+     * emitting anything. If a "close" was already delivered (local close()
+     * forwarded first), the rejection emits nothing further — the sequence is
+     * complete — but pending readers are still woken so nothing hangs.
      */
     private handlePumpFailure(cause: unknown): void {
-        this.pumpDead = true;
-        if (!this.terminalDelivered) {
-            this.terminalDelivered = true;
-            this.internalEmitter.emit("error", cause);
+        switch (this.terminal.kind) {
+            case "open":
+                this.terminal = { kind: "closed" };
+                this.internalEmitter.emit("error", cause);
+                this.rejectReadWaiters(cause);
+                this.internalEmitter.emit("close", true);
+                return;
+            case "errored":
+                this.terminal = { kind: "closed" };
+                this.rejectReadWaiters(cause);
+                this.internalEmitter.emit("close", true);
+                return;
+            case "closed":
+                this.rejectReadWaiters(cause);
+                return;
+            default:
+                return assertNever(this.terminal);
         }
-        this.rejectReadWaiters(cause);
     }
 
     /** Reject every pending push-mode read() (close or failure path). */

@@ -530,11 +530,19 @@ describe("TlsTransportAdapter — push mode pump", () => {
 
         const waiting = bounded(adapter.read(), "push-mode read");
         const failure = new Error("record stream broken");
+        const closes: unknown[] = [];
+        adapter.on("close", (hadError) => {
+            closes.push(hadError);
+        });
         tls.rejectRead(failure);
         // Handle the rejection in the same tick it is created — an unawaited
         // tick here would let Node flag the unhandled rejection first.
         await expect(waiting).rejects.toBe(failure); // pending read() woken, not hung
-        expect(errors).toEqual([failure]); // exactly one terminal outcome
+        // Terminal sequence for a silent pump failure: "error" once, then
+        // "close" once with hadError — the close is what wakes push consumers
+        // (HTTP/1.1 does not listen for "error").
+        expect(errors).toEqual([failure]);
+        expect(closes).toEqual([true]);
 
         // The pump never restarts on its own: no listener removal/re-attach
         // dance needed — no further tls.read() calls are issued.
@@ -543,13 +551,17 @@ describe("TlsTransportAdapter — push mode pump", () => {
         expect(seen).toEqual([]);
     });
 
-    it("a forwarded TLS 'error' after a pump failure does not produce a second terminal event", async () => {
+    it("forwarded error AND close after a pump failure are both suppressed (never a second terminal event)", async () => {
         const tls = new ScriptedTls();
         const adapter = new TlsTransportAdapter(tls);
         const errors: unknown[] = [];
+        const closes: unknown[] = [];
         const seen: string[] = [];
         adapter.on("error", (err) => {
             errors.push(err);
+        });
+        adapter.on("close", (hadError) => {
+            closes.push(hadError);
         });
         adapter.on("data", (chunk) => {
             seen.push(text(chunk));
@@ -558,30 +570,94 @@ describe("TlsTransportAdapter — push mode pump", () => {
         tls.rejectRead(new Error("pump failure"));
         await tick();
         expect(errors).toHaveLength(1);
+        expect(closes).toEqual([true]);
+        // Real stacks commonly forward a close right after the failure
+        // (server FIN after a fatal alert) — the TcpTransport shape. The
+        // adapter's sequence is already complete: suppress both duplicates.
         tls.emit("error", new TlsError("late forwarded error"));
+        tls.emit("close");
         await tick();
         expect(errors).toHaveLength(1);
+        expect(closes).toEqual([true]); // exactly one close
         expect(seen).toEqual([]); // dead pump delivered nothing
     });
 
-    it("a pump failure after a forwarded TLS 'error' does not produce a second terminal event", async () => {
+    it("a pump failure after a forwarded TLS 'error' contributes the mandatory closing event", async () => {
         const tls = new ScriptedTls();
         const adapter = new TlsTransportAdapter(tls);
         const errors: unknown[] = [];
+        const closes: unknown[] = [];
         adapter.on("error", (err) => {
             errors.push(err);
+        });
+        adapter.on("close", (hadError) => {
+            closes.push(hadError);
         });
         adapter.on("data", () => {});
 
         tls.emit("error", new TlsError("forwarded first"));
         await tick();
         expect(errors).toHaveLength(1);
+        expect(closes).toEqual([]); // error alone is not terminal for consumers
 
         tls.rejectRead(new Error("pump failure afterwards"));
         await tick();
         await tick();
         expect(errors).toHaveLength(1); // deduplicated — still exactly one
+        expect(closes).toEqual([true]); // the sequence's one close, from the pump
         expect(tls.readCallCount).toBe(1); // pump dead: no re-read after the failure
+    });
+
+    it("a forwarded close first, then a pump rejection: exactly one close, no error, readers still woken", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const errors: unknown[] = [];
+        const closes: unknown[] = [];
+        adapter.on("error", (err) => {
+            errors.push(err);
+        });
+        adapter.on("close", (hadError) => {
+            closes.push(hadError);
+        });
+        adapter.on("data", () => {});
+
+        const waiting = bounded(adapter.read(), "read at forwarded close");
+        tls.emit("close"); // the one close — forwarded (clean close shape)
+        await expect(waiting).rejects.toThrow("TLS transport closed while a read was pending");
+        expect(closes).toEqual([false]);
+        expect(errors).toEqual([]);
+
+        // The pump's in-flight read then rejects (silent path): the sequence
+        // is already complete, so nothing further may be emitted.
+        tls.rejectRead(new Error("post-close rejection"));
+        await tick();
+        await tick();
+        expect(closes).toEqual([false]); // never a second close
+        expect(errors).toEqual([]); // and no error after close
+    });
+
+    it("a forwarded error followed by a forwarded close emits error once then close once", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const errors: unknown[] = [];
+        const closes: unknown[] = [];
+        adapter.on("error", (err) => {
+            errors.push(err);
+        });
+        adapter.on("close", (hadError) => {
+            closes.push(hadError);
+        });
+        adapter.on("data", () => {});
+
+        tls.emit("error", new TlsError("alert"));
+        await tick();
+        expect(errors).toHaveLength(1);
+        expect(closes).toEqual([]);
+
+        tls.emit("close"); // completes the sequence — the one close
+        await tick();
+        expect(errors).toHaveLength(1);
+        expect(closes).toEqual([false]);
     });
 
     it("re-attaching while the pump is still draining its in-flight read starts no second pump", async () => {
