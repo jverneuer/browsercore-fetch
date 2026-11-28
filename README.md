@@ -18,8 +18,10 @@ Most users want **[browsersmith](https://www.npmjs.com/package/browsersmith)** i
 ## Responsibility
 
 URL parsing, connection reuse, profile loading, redirect policy, cookie
-integration, and automatic protocol selection (h2 vs h1.1 via ALPN). Top of the
-dependency stack: every other `@browsercore/*` package sits below this one.
+integration, and automatic protocol selection (h2 vs h1.1 via ALPN). Near the
+top of the dependency stack: only the composition roots (`browsersmith`,
+`@browsercore/crawlee`) and the `@browsercore/testing`/`http3`/`devtools`
+packages sit above this one.
 
 ## Runtime dependencies via Platform
 
@@ -165,7 +167,9 @@ The rule, in plain words:
   408").
 - **Timeout is per attempt**: `timeoutMs` applies to each attempt; a resent
   request gets a fresh full window. The abort signal is honoured between
-  attempts — an aborted request is never resent.
+  attempts — an aborted request is never resent. An aborted request rejects
+  with a `FetchError` carrying `kind: "AbortError"` (the class itself is
+  internal; match on `kind`).
 - **Redirects are unaffected**: the resend happens inside the per-hop
   dispatch, before redirect handling sees anything.
 - **Opt-out**: `retryOnStaleConnection: false` — on the client
@@ -269,7 +273,9 @@ const client = createClient({
 | `FetchClient` | interface | Reusable client (fetch + close) |
 | `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, Platform) |
 | `FetchOptions` | interface | Per-request options (method, headers, body, profile, signal, …) |
-| `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone()) |
+| `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone(), getHeaderValues(), getSetCookie()) |
+| `FetchRequestId` | branded type | `string & { __brand: "FetchRequestId" }` — opaque id for logging / correlation (client id, `FetchError.requestId`) |
+| `ParsedUrl` | interface | Parsed + validated URL the client dispatches against (scheme/host/port/path/query/fragment) |
 | `FetchMethod` | type union | `GET \| POST \| PUT \| PATCH \| DELETE \| HEAD \| OPTIONS` |
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
 | `FetchError` | class | Base typed error (kind/details/cause) |
@@ -278,16 +284,18 @@ const client = createClient({
 | `RedirectError` | class | Redirect loop / limit exceeded |
 | `ProtocolError` | class | ALPN negotiation failure |
 | `FetchProxyError` | class | Proxy tunnel failure (wrapped proxy `kind` on `proxyKind`) |
-| `AbortError` | class | Request aborted via AbortSignal |
 | `ProxyConfig` / `ProxyScheme` | type re-export | Proxy endpoint shape, canonical home `@browsercore/contracts` |
 | `ProfileId` | type re-export | Browser profile id, canonical home `@browsercore/contracts` |
 | `Clock` / `TimerHandle` | type re-export | Injected time source, canonical home `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock` over the platform globals |
 | `REQUEST_RESEND_EVENT` | const | Event bus name (`"requestResend"`) of the one event emitted per stale-connection resend |
+| `RequestResendEventName` | type | `typeof REQUEST_RESEND_EVENT` — the event name for typed subscribe surfaces |
 | `RequestResendEvent` | interface | Frozen resend event payload (attempt, budget class, reason, protocol, reuse/response-started flags, method/host/path, error kind chain) |
 | `ResendDecision` / `ResendRetryReason` / `ResendReturnReason` / `ResendBudgetClass` | type union | The pure classifier's outcome vocabulary (src/retry.ts) |
 | `ResendAttemptOutcome` / `ResendBudgetsUsed` / `ResendClassificationInput` | interface | Classifier inputs |
+| `WireProtocol` | type union | `"http1" \| "http2"` — the wire protocol of a pooled connection / resend event |
 | `MAX_RESENDS_ON_CONNECTION_ERRORS` / `MAX_RESENDS_REFUSED_STREAM` / `MAX_RESENDS_ON_REQUEST_TIMEOUT` | const | Per-request resend budgets: 50 / 2 / 1 (Chromium's caps) |
+| `assertNever` | function | Exhaustiveness helper — call in the `default` branch of a switch over a union (`default: assertNever(x)`) |
 
 The option types speak canonical `@browsercore/contracts` types
 (`ProxyConfig`, `ProfileId`, `Clock`, `Transport`, `CryptoProvider`);
@@ -302,13 +310,15 @@ and guarded by drift alarms in cookies 0.2.2.
 
 ```
 @browsercore/fetch
-  └─ @browsercore/http2  @browsercore/http1  @browsercore/cookies  @browsercore/profiles  @browsercore/proxy
-        └─ @browsercore/tls
-              └─ @browsercore/crypto  @browsercore/compression  @browsercore/transport
-                    └─ node:net / node:crypto / node:zlib
+  ├─ @browsercore/http2  @browsercore/http1  @browsercore/proxy
+  ├─ @browsercore/tls  @browsercore/transport
+  │     └─ @browsercore/crypto
+  └─ @browsercore/cookies  @browsercore/profiles  @browsercore/compression  @browsercore/contracts
+        └─ node:net / node:crypto / node:zlib
 ```
 
-No package above `@browsercore/fetch` imports from below it.
+The dependency edges only point down: no package listed under
+`@browsercore/fetch` imports it back.
 
 ## Contributing
 
