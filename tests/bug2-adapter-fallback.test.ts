@@ -35,8 +35,11 @@ import type {
 import type { TlsConnection } from "@browsercore/tls";
 import { createPool, type ConnectionPool } from "../src/pool.js";
 import { openTcpTransport } from "../src/dispatch.js";
+import { adaptTlsToTransport } from "../src/tls-adapter.js";
 import { parseUrl } from "../src/url.js";
 import type { ParsedUrl } from "../src/types.js";
+import { bounded, tick } from "./helpers/bounded.js";
+import { ScriptedTls } from "./helpers/scripted-tls.js";
 import { stubEvents } from "./helpers/test-platform.js";
 
 // ---------------------------------------------------------------------------
@@ -316,5 +319,53 @@ describe("pool integration — no adapters throws", () => {
             "openTcpTransport requires net and dns adapters",
         );
         expect(mockConnect).not.toHaveBeenCalled();
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 5. The real HTTP/1.1 stack over the real TLS adapter.
+//
+// The cases above fake BOTH the TLS connection and the HTTP/1.1 connection,
+// so they cannot observe how the adapter hands decrypted records to the
+// HTTP layer. This case keeps the file's fallback intent (the http/1.1 ALPN
+// branch the pool defaults to) but runs the REAL Http1ConnectionImpl over
+// the REAL TlsTransportAdapter: the adapter's pump must deliver the
+// scripted response records to the push-driven HTTP layer, or the request
+// hangs (bounded() turns that regression into a fast failure).
+// ---------------------------------------------------------------------------
+
+describe("pool integration — real Http1ConnectionImpl over the real TLS adapter", () => {
+    it("delivers a scripted http/1.1 response through the adapter pump to the real HTTP layer", async () => {
+        // The file mocks @browsercore/http1's connectHttp1 for the pool tests;
+        // import the REAL module for this case — both sides under test are real.
+        const actualHttp1 = await vi.importActual<typeof import("@browsercore/http1")>("@browsercore/http1");
+        const tls = new ScriptedTls();
+        const transport = adaptTlsToTransport(tls);
+        const conn: Http1Connection = await bounded(
+            actualHttp1.connectHttp1({ transport }),
+            "connectHttp1 (real)",
+        );
+
+        const request: HttpRequest = {
+            method: "GET",
+            url: "/",
+            headers: new Map([["host", "example.com"]]),
+            body: { kind: "empty" },
+        };
+        const responsePromise = bounded(conn.request(request), "real http1 request over TLS adapter");
+        await tick();
+        expect(tls.writes).toHaveLength(1); // request serialized onto the TLS transport
+
+        // Script the server's response across two TLS records, cut mid-body,
+        // fed one record per tick (the pump reads its next record only after
+        // delivering the previous one).
+        tls.resolveRead(new TextEncoder().encode("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\no"));
+        await tick();
+        tls.resolveRead(new TextEncoder().encode("k\n"));
+        await tick();
+
+        const response = await responsePromise;
+        expect(response.statusCode).toBe(200);
+        expect(new TextDecoder().decode(response.body)).toBe("ok\n");
     });
 });

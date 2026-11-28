@@ -24,6 +24,15 @@
  * so the next request dials fresh instead of failing on a dead connection.
  * A take whose transport is already dead (close event not yet processed)
  * discards the entry and redials transparently within the same take.
+ *
+ * For `https:` entries the liveness surface is the EFFECTIVE transport — the
+ * TLS adapter carried on the pooled connection, not the raw TCP dial: the TLS
+ * stream can terminate (silent read failure, close_notify) WITHOUT any
+ * TCP-level close on the raw socket, so an entry whose TLS side is dead must
+ * never be handed out (browsers check socket liveness at handout) and its
+ * adapter's `close` event evicts it like a raw close does. Plain-`http:` and
+ * test-seam entries carry the raw transport as their effective transport, so
+ * both checks collapse into the pre-existing behaviour there.
  */
 
 import type { Transport } from "@browsercore/transport";
@@ -383,6 +392,14 @@ export function createPool(
         // tunneled proxy stream, or the test-seam factory transport) — the
         // layer that observes the server closing the socket.
         watchTransportClose(key, transport, pooled);
+        // The EFFECTIVE transport (TLS adapter for https:, the raw dial
+        // itself otherwise) watches too: a TLS stream can die with no
+        // TCP-level close on the raw socket, and its close event must evict
+        // the idle entry exactly like a raw close does. Same object on the
+        // plain paths — skip the duplicate registration.
+        if (pooled.transport !== transport) {
+            watchTransportClose(key, pooled.transport, pooled);
+        }
         startIdleTimer(key);
         return pooled;
     }
@@ -393,7 +410,12 @@ export function createPool(
             const existing = pool.get(key);
             if (existing !== undefined) {
                 const transport = poolTransports.get(key);
-                if (isTransportOpen(transport)) {
+                // Liveness at handout, on BOTH surfaces: the raw dial (socket
+                // closed between release and this take) and the EFFECTIVE
+                // transport (TLS stream dead while the raw socket still
+                // looks open — browsers never reuse a socket they know is
+                // dead, so neither do we).
+                if (isTransportOpen(transport) && isTransportOpen(existing.transport)) {
                     // The connection is now in use — stop its idle TTL so it is not
                     // evicted mid-request. It is restarted when returned to the pool.
                     clearIdleTimer(key);

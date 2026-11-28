@@ -69,17 +69,27 @@ function asHttpMethod(method: string): HttpMethod {
 /**
  * A pooled protocol connection (HTTP/1.1 or HTTP/2). The protocol-specific
  * implementation is reachable through the `protocol` discriminant.
+ *
+ * `transport` is the EFFECTIVE transport the protocol layer actually speaks
+ * on — the TLS adapter for `https:` targets (where the raw TCP socket can
+ * outlive the TLS stream: the TLS layer dies silently without any TCP-level
+ * close event), the raw transport itself for plain `http:` and the test-seam
+ * factory path. The pool consults it for liveness at handout (a dead TLS
+ * stream must never be handed out, matching browsers' socket-liveness check)
+ * and watches its `close` event to evict entries that die while idle.
  */
 export type PooledConnection =
     | {
           readonly protocol: "http1";
           readonly id: Http1ConnectionId;
           readonly conn: Http1Connection;
+          readonly transport: Transport;
       }
     | {
           readonly protocol: "http2";
           readonly id: string;
           readonly conn: Http2Connection;
+          readonly transport: Transport;
       };
 
 /** Dispatch a request over an HTTP/1.1 connection. */
@@ -226,7 +236,9 @@ export async function establishConnection(
     // Adapt the TLS connection to the Transport interface for the HTTP layer.
     // The adapter owns a private event bus, so no EventProvider is threaded
     // through here — close/error forwarded from the TLS connection land on the
-    // adapter's private emitter, never the shared injected bus.
+    // adapter's private emitter, never the shared injected bus. Its pump
+    // delivers decrypted records to the push-driven http1 layer below (http2
+    // keeps pulling through read()).
     const httpTransport = adaptTlsToTransport(tls);
     if (alpn === "h2") {
         // Seed the connection preface with the profile's full HTTP/2
@@ -255,7 +267,7 @@ export async function establishConnection(
         const conn = await connectHttp2(h2options);
         // Settings are seeded into the connection preface via initialSettings
         // above; they cannot be mutated post-connect (see profile.ts).
-        return { protocol: "http2", id: conn.id, conn };
+        return { protocol: "http2", id: conn.id, conn, transport: httpTransport };
     }
     // Default to HTTP/1.1 when ALPN is missing or selects http/1.1.
     // Thread the compression provider as the decompression backend: the
@@ -266,7 +278,10 @@ export async function establishConnection(
         transport: httpTransport,
         ...(compression === undefined ? {} : { decompressionProvider: compression }),
     });
-    return { protocol: "http1", id: conn.id, conn };
+    // The EFFECTIVE transport is the TLS adapter (see PooledConnection doc):
+    // its state tracks the TLS stream, which can die without any TCP-level
+    // close on the raw dial below.
+    return { protocol: "http1", id: conn.id, conn, transport: httpTransport };
 }
 
 /**
@@ -290,7 +305,9 @@ export async function establishHttp1OverTransport(
         transport,
         ...(compression === undefined ? {} : { decompressionProvider: compression }),
     });
-    return { protocol: "http1", id: conn.id, conn };
+    // Plain-http/seam effective transport IS this transport (no TLS layer in
+    // between — see PooledConnection doc).
+    return { protocol: "http1", id: conn.id, conn, transport };
 }
 
 /**

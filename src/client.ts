@@ -491,7 +491,6 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                 const prevMethod = opts?.method ?? "GET";
                 if (response.status === 303 && opts && !METHODS_PRESERVED_ON_303.has(prevMethod)) {
                     const { body: _body, ...rest } = opts;
-                    void _body;
                     nextOpts = { ...rest, method: "GET" };
                 }
                 const nextResponse = await dispatch(nextUrl, nextOpts);

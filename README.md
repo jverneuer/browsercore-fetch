@@ -106,6 +106,26 @@ that would otherwise take an already-dead connection redials transparently
 within the same request. Client-initiated closes (`client.close()`) and idle
 eviction are unaffected.
 
+### HTTP/1.1 over TLS
+
+Both ALPN outcomes on an `https:` origin are fully supported. The TLS
+connection is adapted to the `Transport` surface by an adapter that delivers
+every decrypted record exactly once, in order, through whichever consumption
+path the protocol layer uses: HTTP/1.1 (push-driven — it listens for `data`
+events) receives records through the adapter's pump; HTTP/2 (pull-driven)
+continues to read records on demand.
+
+When the TLS stream terminates, the adapter emits `error` at most once and
+then exactly one `close` (mirroring a TCP socket's error-then-close ending).
+This holds even for a SILENT TLS death (the underlying read fails without the
+TLS connection reporting anything): the adapter synthesizes the closing
+`close` itself, so an in-flight HTTP/1.1 request rejects promptly instead of
+hanging and `data` consumers observe the end of the stream. Pending `read()`
+callers reject as well. The pool participates: an https entry is checked for
+liveness on its TLS adapter at handout, and a TLS stream that dies while the
+connection sits idle evicts the entry, so the next request dials fresh and is
+never written to a dead stream.
+
 ### Proxied requests
 
 Every request (or a whole client, via `FetchClientOptions.proxy`) can be
