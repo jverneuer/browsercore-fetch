@@ -12,6 +12,13 @@ import type {
 } from "@browsercore/tls";
 import { TlsError } from "@browsercore/tls";
 import { adaptTlsToTransport, TlsTransportAdapter } from "../src/tls-adapter.js";
+import { bounded, tick } from "./helpers/bounded.js";
+import { ScriptedTls } from "./helpers/scripted-tls.js";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const bytes = (s: string): Uint8Array => encoder.encode(s);
+const text = (chunk: unknown): string => decoder.decode(chunk as Uint8Array);
 
 /**
  * A controllable fake {@link TlsConnection}. Tests set `.state`, queue reads,
@@ -305,5 +312,417 @@ describe("tlsCloseReasonToTransport — exhaustiveness default branch", () => {
         tls.setState({ state: "closed", reason: { kind: "surprise" } } as never);
         const adapter = new TlsTransportAdapter(tls);
         expect(() => adapter.state).toThrowError(/Unexpected value/);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Dual-delivery pump (the HTTP/1.1-over-TLS fix). http1 is push-driven
+// (transport.on("data") only) and http2 is pull-driven (transport.read()
+// only); these tests drive both consumption paths against a scripted fake
+// whose read() the test settles call by call, asserting order, exactly-once
+// delivery, and pump lifecycle.
+// ---------------------------------------------------------------------------
+
+describe("TlsTransportAdapter — pull mode (no data listener ever attached)", () => {
+    it("read() passes through and tls.read() is called only by the adapter's read()", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const pending = bounded(adapter.read(), "pull-mode read");
+        // The passthrough itself is the only tls.read() — no eager pump read.
+        expect(tls.readCallCount).toBe(1);
+        tls.resolveRead(bytes("P1"));
+        expect(await pending).toEqual(bytes("P1"));
+        // No pump ever started, so no further reads were issued on its own.
+        expect(tls.readCallCount).toBe(1);
+        expect(tls.pendingReadCount).toBe(0);
+    });
+});
+
+describe("TlsTransportAdapter — push mode pump", () => {
+    it("attaching on('data') starts exactly one pump; payloads are emitted in order exactly once; a second listener starts no second pump", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const first: string[] = [];
+        const second: string[] = [];
+        adapter.on("data", (chunk) => {
+            first.push(text(chunk));
+        });
+        // First pump read is issued synchronously with the attach.
+        expect(tls.readCallCount).toBe(1);
+        adapter.on("data", (chunk) => {
+            second.push(text(chunk));
+        });
+        expect(tls.readCallCount).toBe(1); // no second pump's read
+
+        tls.resolveRead(bytes("one"));
+        await tick();
+        expect(tls.readCallCount).toBe(2); // exactly one follow-up read for one payload
+        tls.resolveRead(bytes("two"));
+        await tick();
+
+        expect(first).toEqual(["one", "two"]);
+        expect(second).toEqual(["one", "two"]);
+    });
+
+    it("once('data') fires exactly once; the pump keeps running while on() listeners remain", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const onceSeen: string[] = [];
+        let onCount = 0;
+        adapter.once("data", (chunk) => {
+            onceSeen.push(text(chunk));
+        });
+        adapter.on("data", () => {
+            onCount++;
+        });
+
+        tls.resolveRead(bytes("first"));
+        await tick();
+        expect(onceSeen).toEqual(["first"]);
+        expect(onCount).toBe(1);
+        expect(tls.readCallCount).toBe(2); // pump did not stop when once() self-removed
+
+        tls.resolveRead(bytes("second"));
+        await tick();
+        expect(onceSeen).toEqual(["first"]); // once() did not fire again
+        expect(onCount).toBe(2);
+    });
+
+    it("read() in push mode returns the same bytes in order with no duplication or loss relative to the 'data' listener", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const listenerChunks: string[] = [];
+        adapter.on("data", (chunk) => {
+            listenerChunks.push(text(chunk));
+        });
+
+        // Reader waiting BEFORE delivery: waiter path.
+        const readA = bounded(adapter.read(), "read a");
+        tls.resolveRead(bytes("a"));
+        await tick();
+        expect(listenerChunks).toEqual(["a"]);
+        expect(await readA).toEqual(bytes("a"));
+
+        // Reader arriving AFTER delivery: queued-reader-copy path.
+        tls.resolveRead(bytes("b"));
+        await tick();
+        expect(listenerChunks).toEqual(["a", "b"]);
+        expect(await bounded(adapter.read(), "read b")).toEqual(bytes("b"));
+
+        tls.resolveRead(bytes("c"));
+        await tick();
+        expect(await bounded(adapter.read(), "read c")).toEqual(bytes("c"));
+        expect(listenerChunks).toEqual(["a", "b", "c"]);
+    });
+
+    it("removing the last 'data' listener stops the pump; the in-flight payload is retained and returned by a later read()", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        const listener = (chunk: unknown): void => {
+            seen.push(text(chunk));
+        };
+        adapter.on("data", listener);
+
+        tls.resolveRead(bytes("delivered"));
+        await tick();
+        expect(seen).toEqual(["delivered"]);
+
+        adapter.off("data", listener);
+        expect(tls.readCallCount).toBe(2); // in-flight read outstanding
+        tls.resolveRead(bytes("in-flight"));
+        await tick();
+        await tick();
+        // Pump stopped without broadcasting: nothing reached the (removed)
+        // listener and no further reads were issued.
+        expect(seen).toEqual(["delivered"]);
+        expect(tls.readCallCount).toBe(2);
+        expect(adapter.listenerCount("data")).toBe(0);
+
+        // The queue keeps the stream intact for read() callers: first the
+        // queued reader copy of the already-broadcast chunk, then the retained
+        // in-flight payload — oldest bytes first, nothing lost.
+        expect(await bounded(adapter.read(), "queued reader copy")).toEqual(bytes("delivered"));
+        expect(await bounded(adapter.read(), "retained read")).toEqual(bytes("in-flight"));
+    });
+
+    it("re-attaching a listener delivers retained bytes first, then newly read payloads, in order", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const firstListener: string[] = [];
+        const secondListener: string[] = [];
+        const first = (chunk: unknown): void => {
+            firstListener.push(text(chunk));
+        };
+        const second = (chunk: unknown): void => {
+            secondListener.push(text(chunk));
+        };
+        adapter.on("data", first);
+        tls.resolveRead(bytes("r1"));
+        await tick();
+
+        adapter.off("data", first);
+        tls.resolveRead(bytes("r2")); // in-flight when the listener left → retained
+        await tick();
+        expect(firstListener).toEqual(["r1"]); // r2 was never broadcast
+
+        adapter.on("data", second);
+        tls.resolveRead(bytes("r3"));
+        await tick();
+
+        // Retained first, then new — and the old listener saw none of it.
+        expect(secondListener).toEqual(["r2", "r3"]);
+        expect(firstListener).toEqual(["r1"]);
+    });
+
+    it("removeAllListeners() behaves like removing the last listener: pump stops, in-flight payload retained", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        adapter.on("data", (chunk) => {
+            seen.push(text(chunk));
+        });
+        tls.resolveRead(bytes("x"));
+        await tick();
+        expect(seen).toEqual(["x"]);
+
+        adapter.removeAllListeners();
+        tls.resolveRead(bytes("y"));
+        await tick();
+        await tick();
+        expect(seen).toEqual(["x"]); // "y" retained, not broadcast
+        // Stream order kept for readers: the queued copy of "x", then "y".
+        expect(await bounded(adapter.read(), "queued reader copy")).toEqual(bytes("x"));
+        expect(await bounded(adapter.read(), "retained read")).toEqual(bytes("y"));
+    });
+
+    it("removeAllListeners('data') behaves the same for the pump", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        adapter.on("data", (chunk) => {
+            seen.push(text(chunk));
+        });
+        adapter.on("error", () => {}); // non-data listener survives the targeted removal
+        tls.resolveRead(bytes("x"));
+        await tick();
+
+        adapter.removeAllListeners("data");
+        tls.resolveRead(bytes("y"));
+        await tick();
+        await tick();
+        expect(seen).toEqual(["x"]);
+        expect(await bounded(adapter.read(), "queued reader copy")).toEqual(bytes("x"));
+        expect(await bounded(adapter.read(), "retained read")).toEqual(bytes("y"));
+    });
+
+    it("pump failure: tls.read() rejection stops the pump for good, rejects pending reads, and delivers the terminal error exactly once", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        const errors: unknown[] = [];
+        adapter.on("data", (chunk) => {
+            seen.push(text(chunk));
+        });
+        adapter.on("error", (err) => {
+            errors.push(err);
+        });
+
+        const waiting = bounded(adapter.read(), "push-mode read");
+        const failure = new Error("record stream broken");
+        tls.rejectRead(failure);
+        // Handle the rejection in the same tick it is created — an unawaited
+        // tick here would let Node flag the unhandled rejection first.
+        await expect(waiting).rejects.toBe(failure); // pending read() woken, not hung
+        expect(errors).toEqual([failure]); // exactly one terminal outcome
+
+        // The pump never restarts on its own: no listener removal/re-attach
+        // dance needed — no further tls.read() calls are issued.
+        await tick();
+        expect(tls.readCallCount).toBe(1);
+        expect(seen).toEqual([]);
+    });
+
+    it("a forwarded TLS 'error' after a pump failure does not produce a second terminal event", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const errors: unknown[] = [];
+        const seen: string[] = [];
+        adapter.on("error", (err) => {
+            errors.push(err);
+        });
+        adapter.on("data", (chunk) => {
+            seen.push(text(chunk));
+        });
+
+        tls.rejectRead(new Error("pump failure"));
+        await tick();
+        expect(errors).toHaveLength(1);
+        tls.emit("error", new TlsError("late forwarded error"));
+        await tick();
+        expect(errors).toHaveLength(1);
+        expect(seen).toEqual([]); // dead pump delivered nothing
+    });
+
+    it("a pump failure after a forwarded TLS 'error' does not produce a second terminal event", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const errors: unknown[] = [];
+        adapter.on("error", (err) => {
+            errors.push(err);
+        });
+        adapter.on("data", () => {});
+
+        tls.emit("error", new TlsError("forwarded first"));
+        await tick();
+        expect(errors).toHaveLength(1);
+
+        tls.rejectRead(new Error("pump failure afterwards"));
+        await tick();
+        await tick();
+        expect(errors).toHaveLength(1); // deduplicated — still exactly one
+        expect(tls.readCallCount).toBe(1); // pump dead: no re-read after the failure
+    });
+
+    it("re-attaching while the pump is still draining its in-flight read starts no second pump", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const first: string[] = [];
+        const second: string[] = [];
+        const firstListener = (chunk: unknown): void => {
+            first.push(text(chunk));
+        };
+        const secondListener = (chunk: unknown): void => {
+            second.push(text(chunk));
+        };
+        adapter.on("data", firstListener);
+        tls.resolveRead(bytes("a"));
+        await tick(); // read #2 now in flight
+
+        // Remove while read #2 is outstanding, then re-attach BEFORE it
+        // resolves: the still-running pump must serve the new listener itself.
+        adapter.off("data", firstListener);
+        adapter.on("data", secondListener);
+        tls.resolveRead(bytes("b"));
+        await tick();
+
+        expect(first).toEqual(["a"]);
+        expect(second).toEqual(["b"]);
+        // Two delivered payloads plus exactly ONE outstanding pump read — a
+        // second pump would have issued its own read on the re-attach (4+).
+        expect(tls.readCallCount).toBe(3);
+    });
+
+    it("re-attaching a listener after a pump failure does not restart the pump", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        const listener = (chunk: unknown): void => {
+            seen.push(text(chunk));
+        };
+        adapter.on("data", listener);
+        tls.rejectRead(new Error("stream broken"));
+        await tick();
+
+        adapter.on("data", (chunk) => {
+            seen.push(text(chunk));
+        }); // fresh listener — a restart here would re-pump a broken stream
+        await tick();
+        await tick();
+        expect(tls.readCallCount).toBe(1); // no further tls.read() calls
+        expect(seen).toEqual([]);
+    });
+
+    it("a throwing 'data' listener surfaces exactly one terminal error instead of an unhandled rejection", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const errors: unknown[] = [];
+        adapter.on("error", (err) => {
+            errors.push(err);
+        });
+        adapter.on("data", () => {
+            throw new Error("listener bug");
+        });
+
+        tls.resolveRead(bytes("boom"));
+        await tick();
+        expect(errors).toHaveLength(1); // the listener's throw, delivered once
+        await tick();
+        expect(tls.readCallCount).toBe(1); // pump dead — no restart, no repeat
+    });
+
+    it("a push-mode read pending when the last listener leaves is served from the retained payload", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const listener = (): void => {};
+        adapter.on("data", listener);
+
+        // Reader waiting BEFORE the listener leaves: the retained in-flight
+        // payload must wake it (never hang).
+        const waiting = bounded(adapter.read(), "waiter at pump stop");
+        adapter.off("data", listener);
+        tls.resolveRead(bytes("kept"));
+        await tick();
+        expect(await waiting).toEqual(bytes("kept"));
+        expect(adapter.listenerCount("data")).toBe(0);
+    });
+
+    it("attaching a 'data' listener to an adapter whose TLS connection is already closed neither starts the pump nor throws", () => {
+        const tls = new ScriptedTls();
+        tls.setState({ state: "closed", reason: { kind: "close_notify" } });
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        expect(() => {
+            adapter.on("data", (chunk) => {
+                seen.push(text(chunk));
+            });
+        }).not.toThrow();
+        expect(tls.readCallCount).toBe(0); // no pump
+        expect(seen).toEqual([]);
+    });
+
+    it("pull → push switch with a passthrough read pending: the two consumers receive disjoint, ordered, complete data", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const readerChunks: string[] = [];
+        const listenerChunks: string[] = [];
+
+        // Pull-mode read in flight when the first "data" listener attaches.
+        const passthrough = bounded(adapter.read(), "passthrough read");
+        expect(tls.readCallCount).toBe(1);
+        adapter.on("data", (chunk) => {
+            listenerChunks.push(text(chunk));
+        });
+
+        tls.resolveRead(bytes("P1"));
+        readerChunks.push(text(await passthrough)); // the pending caller keeps its own record
+        await tick();
+        expect(tls.readCallCount).toBe(2); // pump issued its OWN read, did not steal P1
+
+        tls.resolveRead(bytes("P2"));
+        await tick();
+
+        expect(listenerChunks).toEqual(["P2"]); // listener never sees P1
+        expect(readerChunks).toEqual(["P1"]);
+        // Disjoint halves whose union is the complete ordered stream.
+        expect([...readerChunks, ...listenerChunks]).toEqual(["P1", "P2"]);
+    });
+});
+
+describe("TlsTransportAdapter — push-mode reads across terminal events", () => {
+    it("a push-mode read pending when the TLS connection closes rejects instead of hanging", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const seen: string[] = [];
+        adapter.on("data", (chunk) => {
+            seen.push(text(chunk));
+        });
+
+        const waiting = bounded(adapter.read(), "read at close time");
+        tls.emit("close");
+        // Handle the rejection immediately — no tick before the expect, or the
+        // rejection window would be flagged as unhandled.
+        await expect(waiting).rejects.toThrow("TLS transport closed while a read was pending");
+        expect(seen).toEqual([]);
     });
 });
