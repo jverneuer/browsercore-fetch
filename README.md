@@ -134,7 +134,13 @@ The rule, in plain words:
   headers, write on a dead connection, request refused on an already-closed
   connection), or on HTTP/2 a graceful GOAWAY (`NO_ERROR`), RST_STREAM with
   `REFUSED_STREAM`, the preface-ping failure, or the session's transport/TLS
-  death.
+  death. "Nothing received" is observed per protocol through a hook: HTTP/1.1's
+  `onInformationalResponse` fires for each interim 1xx (a `100 Continue` or
+  `103 Early Hints`) drained before the final response, HTTP/2's
+  `onResponseHeaders` fires when a response HEADERS block is decoded — and
+  after either has fired, Chromium's `HasReceivedResponse()` is true (a 1xx
+  resets `response_.headers` non-null, http_network_transaction.cc ≈1676), so
+  a death after it SURFACES instead of resending.
 - **Any method**: POST/PUT/DELETE resend exactly like GET (Chromium's
   `ResetConnectionAndRequestForResend` rebuilds the request from the same data
   without re-evaluating cookies). The wire request is built once per request —

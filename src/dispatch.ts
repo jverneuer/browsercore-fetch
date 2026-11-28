@@ -29,6 +29,7 @@ import {
     type Http1ConnectionId,
     type HttpMethod,
     type HttpRequest,
+    type InformationalResponseHook,
 } from "@browsercore/http1";
 import { connectHttp2, type Http2Connection, type Http2Options, type OnResponseHeaders } from "@browsercore/http2";
 import type { BrowserProfile } from "@browsercore/profiles";
@@ -105,7 +106,19 @@ export type PooledConnection =
           reused: boolean;
       };
 
-/** Dispatch a request over an HTTP/1.1 connection. */
+/**
+ * Dispatch a request over an HTTP/1.1 connection.
+ *
+ * `onInformationalResponse` is the stale-connection-resend signal's http1 half
+ * (http1 0.2.8): it fires for each interim (1xx) response drained before the
+ * final one, which is exactly the point Chromium's `HasReceivedResponse()`
+ * turns true — after a 1xx the transaction resets `response_.headers` to a
+ * fresh non-null object (http_network_transaction.cc ≈1676) so
+ * `ShouldResendRequest()` returns false and a later death must SURFACE. The
+ * dispatch loop passes a hook that records "response started"; a request that
+ * rejects with the flag still false died before any response and MAY qualify
+ * for a transparent resend. Omitting the hook is zero behaviour change.
+ */
 export async function dispatchHttp1(
     conn: Http1Connection,
     url: ParsedUrl,
@@ -119,6 +132,7 @@ export async function dispatchHttp1(
      * {@link profileHttp1Config}.
      */
     headerCasing?: HeaderCasing,
+    onInformationalResponse?: InformationalResponseHook,
 ): Promise<FetchResponse> {
     const wireHeaders = new Map(headers);
     if (!wireHeaders.has("host")) {
@@ -136,14 +150,16 @@ export async function dispatchHttp1(
         wireHeaders.set("content-length", String(bodyBytes.length));
     }
     // Build the request with the impersonation casing threaded through. The
-    // conditional spread keeps `headerCasing` absent (not `undefined`) when no
-    // mode is supplied — required under exactOptionalPropertyTypes.
+    // conditional spreads keep `headerCasing`/`onInformationalResponse` absent
+    // (not `undefined`) when not supplied — required under
+    // exactOptionalPropertyTypes.
     const request: HttpRequest = {
         method: asHttpMethod(method),
         url: requestTarget(url),
         headers: wireHeaders,
         body: bodyKind(body),
         ...(headerCasing === undefined ? {} : { headerCasing }),
+        ...(onInformationalResponse === undefined ? {} : { onInformationalResponse }),
     };
     const response = await conn.request(request);
     // HTTP/1.1 decompresses the body in its `_decodeBody` based on the

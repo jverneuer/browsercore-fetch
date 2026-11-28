@@ -49,7 +49,12 @@ export interface FetchOptions {
     readonly followRedirects?: boolean;
     /** Maximum redirects before raising {@link RedirectError}. Default 20. */
     readonly maxRedirects?: number;
-    /** Request timeout in milliseconds (covers full round-trip). Default 30_000. */
+    /**
+     * Request timeout in milliseconds, applied PER ATTEMPT: the timer is
+     * re-armed for a resent request (see "Resending on a stale connection" in
+     * the README), so a resent attempt gets a fresh full window. Default
+     * 30_000.
+     */
     readonly timeoutMs?: number;
     /** Cookie jar to send cookies from and store Set-Cookie into. */
     readonly cookieJar?: CookieJar;

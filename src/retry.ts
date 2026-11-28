@@ -146,10 +146,12 @@ export interface ResendAttemptOutcome {
     readonly reused: boolean;
     /**
      * Response headers had been passed up before the failure — final headers,
-     * or a 1xx (Chromium's HasReceivedResponse(): the http2 onResponseHeaders
-     * hook fires on 1xx HEADERS too). Always false for http1 in practice:
-     * http1's typed errors already encode it (ConnectionClosedError is only
-     * raised before complete headers; after headers it is ResponseTruncatedError).
+     * or an interim 1xx (Chromium's HasReceivedResponse(): a 1xx resets
+     * response_.headers to a fresh non-null object, http_network_transaction.cc
+     * ≈1676, so a death after it is NOT resendable). Both protocols observe it
+     * through a hook: http1's `onInformationalResponse` fires for each interim
+     * 1xx drained before the final response, http2's `onResponseHeaders` fires
+     * when a response HEADERS block (incl. a 1xx) is decoded.
      */
     readonly responseStarted: boolean;
     /** The attempt's rejection; undefined when the attempt resolved with a response. */

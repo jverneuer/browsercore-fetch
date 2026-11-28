@@ -15,8 +15,10 @@
  */
 import { describe, expect, it } from "vitest";
 import { ConnectionClosedError, ResponseTruncatedError } from "@browsercore/http1";
+import { createCookieJar } from "@browsercore/cookies";
 import { AbortError, FetchError, FetchTimeoutError } from "../src/errors.js";
 import { fetch, REQUEST_RESEND_EVENT, type RequestResendEvent } from "../src/index.js";
+import { cookieUrl, parseUrl } from "../src/url.js";
 import {
     makeHttp1Harness,
     okResponse,
@@ -140,6 +142,85 @@ describe("stale connection resend — http/1.1, reused connection dies before an
             expect(harness.dials).toHaveLength(1);
             // Nothing was resent, so nothing was emitted.
             expect(events).toHaveLength(0);
+        } finally {
+            await harness.client.close();
+        }
+    });
+
+    it.each([
+        ["103 Early Hints", "HTTP/1.1 103 Early Hints\r\nlink: </style.css>\r\n\r\n"],
+        ["100 Continue", "HTTP/1.1 100 Continue\r\n\r\n"],
+    ])("a death after an interim %s is NOT resent (HasReceivedResponse) — one dial, typed error surfaces, no event", async (_name, interim) => {
+        // Chromium ≈1676: a 1xx resets response_.headers to a fresh non-null
+        // object, so HasReceivedResponse() is true and ShouldResendRequest()
+        // returns false — a death after an interim response must surface even
+        // though the FINAL response never started. http1 0.2.8's
+        // onInformationalResponse hook is the observation point.
+        const { handler } = countingHandler("/two", () => ({ rawBytes: new TextEncoder().encode(interim) }));
+        const harness = makeHttp1Harness(handler);
+        const events = collectResendEvents(harness);
+        try {
+            await warmUp(harness);
+
+            const pending = harness.client.fetch("http://example.com/two");
+            await harness.servers[0]?.waitForRequests(2);
+            // A macrotask: the interim block must be consumed and the hook
+            // fired BEFORE the socket dies (a real interim always arrives in
+            // its own event-loop turn).
+            await settle();
+            harness.clientTransports[0]?.remoteClose();
+
+            const outcome = await bounded(pending, "death after interim to surface").catch((e: unknown) => e);
+            expect(outcome).toBeInstanceOf(FetchError);
+            expect((outcome as FetchError).cause).toBeInstanceOf(ConnectionClosedError);
+            // NOT resent: still the single dial the warm-up made.
+            expect(harness.dials).toHaveLength(1);
+            expect(events).toHaveLength(0);
+        } finally {
+            await harness.client.close();
+        }
+    });
+
+    it("cookies are NOT re-evaluated: a cookie stored mid-flight does not change the resent request bytes", async () => {
+        // The resend event is the exact seam between the failed attempt and
+        // the next take — mutating the jar there would change a re-evaluated
+        // Cookie header. Chromium rebuilds the request from the same data
+        // (ResetConnectionAndRequestForResend, cookies NOT re-evaluated); the
+        // resent request's whole written byte string must therefore be
+        // identical to the failed attempt's.
+        const jar = createCookieJar();
+        let attempts = 0;
+        const harness = makeHttp1Harness((req) => {
+            if (req.url === "/two") {
+                attempts += 1;
+                return attempts === 1 ? undefined : okResponse();
+            }
+            return okResponse();
+        }, { cookieJar: jar });
+        harness.events.on(REQUEST_RESEND_EVENT, () => {
+            jar.setCookie("sneaky=midflight; Path=/", cookieUrl(parseUrl("http://example.com/two")));
+        });
+        try {
+            await warmUp(harness);
+
+            const pending = harness.client.fetch("http://example.com/two");
+            await harness.servers[0]?.waitForRequests(2);
+            await settle();
+            harness.clientTransports[0]?.remoteClose();
+
+            const response = await bounded(pending, "resent /two to resolve");
+            expect(response.status).toBe(200);
+            expect(harness.dials).toHaveLength(2);
+            // The mutation really landed in the jar — the seam is honest.
+            const sneaky = jar
+                .getCookies(cookieUrl(parseUrl("http://example.com/two")))
+                .some((cookie) => cookie.name === "sneaky");
+            expect(sneaky).toBe(true);
+            // …and still the resent bytes are IDENTICAL: no cookie: header
+            // appeared, nothing was rebuilt.
+            const deadWrite = harness.clientTransports[0]?.writtenChunks[1];
+            const freshWrite = harness.clientTransports[1]?.writtenChunks[0];
+            expect(freshWrite).toEqual(deadWrite);
         } finally {
             await harness.client.close();
         }
@@ -501,8 +582,10 @@ describe("stale connection resend — http/1.1, reused connection dies before an
                 path: "/two",
                 errorKinds: ["ConnectionClosedError"],
             });
-            // The payload is frozen — observers cannot mutate it.
+            // The payload is frozen — observers cannot mutate it, including
+            // the errorKinds chain array (fully immutable, not shallow).
             expect(Object.isFrozen(event)).toBe(true);
+            expect(Object.isFrozen(event?.errorKinds)).toBe(true);
         } finally {
             await harness.client.close();
         }

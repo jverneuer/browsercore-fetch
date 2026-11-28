@@ -286,6 +286,34 @@ describe("stale connection resend — http/2 wire level (real frames)", () => {
         }
     });
 
+    it("an interim 1xx HEADERS block then connection death: the hook fired (HasReceivedResponse counts the interim)", async () => {
+        // Chromium ≈1676 counts an interim response as "response received" —
+        // the http2 hook must fire on a real 1xx HEADERS frame, not only on
+        // the final one (this is the h2 half of the "no informational
+        // response" resend clause).
+        let responseStarted = false;
+        const { promise, conn } = await wireDispatch(
+            () => {
+                responseStarted = true;
+            },
+            (server, streamId) => {
+                // A 103 Early Hints HEADERS block (END_HEADERS, no
+                // END_STREAM — the stream stays open awaiting the final
+                // response), then the session dies before it.
+                server.writeFrame(headersFrame(streamId, 103));
+                setTimeout(() => {
+                    server.kill();
+                }, 0);
+            },
+        );
+        try {
+            await expect(bounded(promise, "death after 1xx to surface")).rejects.toThrow();
+            expect(responseStarted).toBe(true);
+        } finally {
+            await conn.close();
+        }
+    });
+
     it("session dies mid-body AFTER response headers: the hook fired (responseStarted) and the failure surfaces", async () => {
         let responseStarted = false;
         const { promise, conn } = await wireDispatch(
@@ -544,6 +572,33 @@ describe("stale connection resend — http/2 client level (scripted pool)", () =
             const response = await bounded(client.fetch("https://example.com/h2"), "h2 408 to resolve");
             // HttpNetworkTransaction.cc:1634 — 408 retries for HTTP/1.1 only.
             expect(response.status).toBe(408);
+            expect(fakePool.getConnection).toHaveBeenCalledTimes(1);
+            expect(resends).toHaveLength(0);
+        } finally {
+            await client.close();
+        }
+    });
+
+    it("a death after an interim 1xx (hook fired) on a reused session: NOT resent — one take, no event", async () => {
+        // The wire test above proves the hook fires on a real 1xx HEADERS
+        // block; here the failure that follows is the graceful-GOAWAY class —
+        // an error that WOULD resend without the interim, so this pins the h2
+        // half of "no informational response received" exactly.
+        fakePool.getConnection.mockReset();
+        fakePool.getConnection.mockImplementation(async () => {
+            const conn = scriptedH2Conn("h2-after-1xx", (req: Http2Request) => {
+                // The real stream fires the hook the moment the 1xx HEADERS
+                // decodes (see the wire test); then the session dies before
+                // the final HEADERS.
+                req.onResponseHeaders?.();
+                return Promise.reject(new GoawayReceivedError(1 as Http2StreamId, 0, new Uint8Array(0)));
+            });
+            return { protocol: "http2" as const, id: conn.id, conn, transport: unusedTransport(), reused: true };
+        });
+        const { client, resends } = makeH2Client();
+        try {
+            await expect(bounded(client.fetch("https://example.com/h2"), "death after 1xx to surface")).rejects.toThrow(FetchError);
+            // NOT resent: one take, no resend event.
             expect(fakePool.getConnection).toHaveBeenCalledTimes(1);
             expect(resends).toHaveLength(0);
         } finally {

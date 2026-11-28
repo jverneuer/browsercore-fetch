@@ -469,7 +469,9 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                 method,
                 host: url.host,
                 path: requestTarget(url),
-                errorKinds: error === undefined ? [] : errorKindChain(error),
+                // The chain array is frozen too — the event is fully immutable,
+                // not just shallow-frozen.
+                errorKinds: Object.freeze(error === undefined ? [] : errorKindChain(error)),
             });
             resolvedEvents.emit(REQUEST_RESEND_EVENT, event);
         };
@@ -530,17 +532,17 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                         const attemptTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
                             finishWithError(new FetchTimeoutError(timeoutMs));
                         });
-                        // http2 only: flipped by the onResponseHeaders hook the
-                        // moment response HEADERS (incl. a 1xx) are decoded —
-                        // the "no response received" half of Chromium's
-                        // ShouldResendRequest predicate. http1 needs no hook:
-                        // its ConnectionClosedError is only raised before
-                        // complete headers (after headers it is
-                        // ResponseTruncatedError), so the error type already
-                        // encodes it.
+                        // Flipped the moment a response is received — the
+                        // "no response received" half of Chromium's
+                        // ShouldResendRequest predicate (HasReceivedResponse(),
+                        // which counts an interim 1xx: after a 1xx the
+                        // transaction's response_.headers is non-null and a
+                        // later death must surface). http1 flips it through the
+                        // onInformationalResponse hook (each interim 1xx),
+                        // http2 through the onResponseHeaders hook (response
+                        // HEADERS decoded, incl. a 1xx).
                         let responseStarted = false;
-                        try {
-                            // Sequential by necessity: attempt N+1 starts only
+                        try {                            // Sequential by necessity: attempt N+1 starts only
                             // after attempt N's outcome is classified (the
                             // resend rule is inherently serial — Chromium's
                             // STATE_CREATE_STREAM loop is too).
@@ -572,6 +574,13 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                                         opts?.body,
                                         resolvedCompression,
                                         headerCasing,
+                                        // The response-started marker for the
+                                        // resend predicate: each interim (1xx)
+                                        // response counts as "response
+                                        // received" (dispatch.ts doc).
+                                        () => {
+                                            responseStarted = true;
+                                        },
                                     );
                                     break;
                                 }
