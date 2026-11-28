@@ -115,6 +115,17 @@ export interface PoolOptions {
      */
     clock?: Clock;
     /**
+     * Opt-in trust anchors for certificate chain verification (raw
+     * DER-encoded root certificates). The client validates + freezes them
+     * once, at `createClient`, and threads the same frozen copy here; every
+     * https dial — DIRECT and PROXIED (TLS always terminates at the origin,
+     * never at the proxy) — hands them to `establishConnection`, which passes
+     * them on to `connectTls`. Absent or empty → hostname-only, the
+     * historical behaviour. Pool entries are per client, so the anchors
+     * naturally live exactly as long as the connections they verify.
+     */
+    trustAnchors?: readonly Uint8Array[];
+    /**
      * Test seam: override how the transport for an origin is established.
      * When provided, this is called instead of opening a real TCP transport +
      * TLS handshake. It must return a {@link Transport} that speaks the bytes
@@ -361,7 +372,11 @@ export function createPool(
                             "Pass crypto via PoolOptions or provide a Platform.",
                     );
                 }
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression);
+                // trustAnchors (opt-in chain verification) threads on BOTH
+                // https dial paths — direct and proxied — so a proxied
+                // connection verifies the origin's chain exactly like a
+                // direct one (TLS ends at the origin).
+                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors);
             }
         } else {
             // openProxiedTransport throws a clear error when the net adapter
@@ -383,7 +398,8 @@ export function createPool(
                 }
                 // TLS terminates at the ORIGIN, not the proxy — serverName stays
                 // the origin host and the handshake runs over the tunneled stream.
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression);
+                // trustAnchors threads here too (see the direct path above).
+                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors);
             }
         }
         poolTransports.set(key, transport);

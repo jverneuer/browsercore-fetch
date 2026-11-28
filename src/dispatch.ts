@@ -262,6 +262,16 @@ export async function establishConnection(
     events: EventProvider,
     crypto: CryptoProvider,
     compression: CompressionProvider | undefined,
+    /**
+     * Opt-in trust anchors (raw DER root certificates) for certificate chain
+     * verification — the client resolves + freezes them once, at
+     * `createClient`, and every https dial (direct and proxied) threads the
+     * same copy here. Absent or empty → hostname-only, the historical
+     * behaviour: the key is then OMITTED from the connectTls options (never
+     * passed as `undefined`) so a verification-off handshake hands tls the
+     * exact options object it received before this option existed.
+     */
+    trustAnchors?: readonly Uint8Array[],
 ): Promise<PooledConnection> {
     const tlsConfig = profileToTlsConfig(profile, serverName);
     const tls = await connectTls({
@@ -275,6 +285,13 @@ export async function establishConnection(
         // compress_certificate (27) and CompressedCertificate replies are
         // expanded; without one, the tls layer strips ext 27 itself.
         ...(compression === undefined ? {} : { compression }),
+        // Opt-in chain verification: with anchors the tls layer builds the
+        // chain and verifies signatures, intermediate CA flags, validity and
+        // the root SPKI against them, ON TOP of the hostname check it always
+        // performs. The conditional spread keeps the key ABSENT (not
+        // `undefined`) under exactOptionalPropertyTypes when the option is
+        // off — pinning today's wire shape exactly.
+        ...(trustAnchors === undefined || trustAnchors.length === 0 ? {} : { trustAnchors }),
     });
     const alpn = tls.alpnProtocol;
     // Adapt the TLS connection to the Transport interface for the HTTP layer.

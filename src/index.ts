@@ -10,6 +10,7 @@ export { createClient } from "./client.js";
 export type { FetchClient, FetchClientOptions } from "./client.js";
 
 export {
+    FetchConfigError,
     FetchError,
     FetchProxyError,
     FetchTimeoutError,
