@@ -287,8 +287,8 @@ export async function establishConnection(
         ...(compression === undefined ? {} : { compression }),
         // Opt-in chain verification: with anchors the tls layer builds the
         // chain to one of them and validates it per its certificate-validation
-        // rules (see the "Certificate chain validation" section of that
-        // package's README), ON TOP of the hostname check it always performs.
+        // rules (see the certificate-validation notes in that package's
+        // README), ON TOP of the hostname check it always performs.
         // The conditional spread keeps the key ABSENT (not `undefined`) under
         // exactOptionalPropertyTypes when the option is off — pinning today's
         // wire shape exactly.

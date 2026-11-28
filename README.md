@@ -232,10 +232,10 @@ those anchors IN ADDITION to the hostname check.
   TLS-inspecting proxies or talking to private CAs).
 - **With `trustAnchors`, the server's chain is built to one of the anchors
   and validated according to the @browsercore/tls certificate-validation
-  rules** — see the "Certificate chain validation" section of that package's
-  README for the exact checks and their current limitations. The one
-  limitation stable across this whole stack: there is NO revocation checking
-  (no CRL, no OCSP) anywhere.
+  rules** — see the certificate-validation notes in the README of
+  @browsercore/tls for the exact checks and their current limitations. The
+  one limitation stable across this whole stack: there is NO revocation
+  checking (no CRL, no OCSP) anywhere.
 - **Anchors are copied + frozen at `createClient`**: mutating the caller's
   array or buffers afterwards never changes what later connections verify.
 - **Validation is eager**: each entry must be a non-empty byte view (a

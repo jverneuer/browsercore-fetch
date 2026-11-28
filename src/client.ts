@@ -149,8 +149,8 @@ export interface FetchClientOptions {
      * (root) certificates. Present and non-empty → EVERY TLS connection this
      * client makes (direct or proxied — TLS always terminates at the origin)
      * has its chain built to one of the anchors and validated according to
-     * @browsercore/tls's certificate-validation rules (see the "Certificate
-     * chain validation" section of that package's README for the exact
+     * @browsercore/tls's certificate-validation rules (see the
+     * certificate-validation notes in that package's README for the exact
      * checks and limitations), in addition to the hostname check. Absent or
      * empty → hostname-only, exactly the historical behaviour; the default is
      * deliberately unchanged so consumers behind TLS-inspecting proxies or
@@ -158,8 +158,12 @@ export interface FetchClientOptions {
      *
      * The anchors are copied + frozen at {@link createClient}: later mutation
      * of the caller's array or buffers never changes what is verified. Each
-     * entry must be a non-empty `Uint8Array` — violations raise
-     * {@link FetchConfigError} at createClient, never a per-connection error.
+     * entry must be a non-empty one-byte-per-element array view of the DER
+     * bytes — a `Uint8Array` (any realm), a `Buffer`, a `Uint8ClampedArray`;
+     * it is accepted structurally and copied into a plain `Uint8Array`.
+     * Wider element sizes (a PEM mis-decode into `Uint16Array`), `DataView`,
+     * and non-views raise {@link FetchConfigError} at createClient, never a
+     * per-connection error.
      *
      * CLIENT-LEVEL ONLY by design: a per-request override would need its own
      * connection-pool key, so there is deliberately no per-request option —
