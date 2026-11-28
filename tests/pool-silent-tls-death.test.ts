@@ -179,4 +179,36 @@ describe("pool — silent TLS death while idle", () => {
             await pool.drain();
         }
     });
+
+    it("an effective transport already closed at take time — no close event, watcher never fired — is never handed out", async () => {
+        const pool = buildPool();
+        try {
+            const first = await pool.getConnection(target, undefined);
+            const firstConn = asHttp1(first);
+            expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
+            pool.release(target);
+
+            // Death WITHOUT any event: the TLS state flips to closed
+            // silently and the pump's outstanding read is left untouched —
+            // no pump failure, no adapter close, so the pool's close watcher
+            // never fires. At the next take the entry is still pooled and
+            // its raw dial still looks open; ONLY the take-time liveness
+            // check on the EFFECTIVE transport can see this death.
+            dials[0]!.setState({ state: "closed", reason: { kind: "transport_closed" } });
+
+            // The take must discard the dead entry and dial fresh.
+            const second = await pool.getConnection(target, undefined);
+            expect(dials).toHaveLength(2);
+            const secondConn = asHttp1(second);
+            expect(secondConn).not.toBe(firstConn);
+
+            // The fresh connection works, and the dead stream never sees
+            // another byte.
+            expect(await roundTrip(secondConn, dials[1]!, "two")).toBe(200);
+            expect(dials[0]!.writes).toHaveLength(1);
+            expect(dials[1]!.writes).toHaveLength(1);
+        } finally {
+            await pool.drain();
+        }
+    });
 });

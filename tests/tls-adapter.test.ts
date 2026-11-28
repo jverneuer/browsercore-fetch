@@ -660,6 +660,67 @@ describe("TlsTransportAdapter — push mode pump", () => {
         expect(closes).toEqual([false]);
     });
 
+    it("silent read rejection emits the ordered sequence [error, close]", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const order: string[] = [];
+        adapter.on("error", () => {
+            order.push("error");
+        });
+        adapter.on("close", () => {
+            order.push("close");
+        });
+        adapter.on("data", () => {});
+
+        tls.rejectRead(new Error("silent stream death"));
+        await tick();
+        // Exactly two events, error first, close always last.
+        expect(order).toEqual(["error", "close"]);
+    });
+
+    it("forwarded error, pump rejection, forwarded close: one error, one close, error first", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const order: string[] = [];
+        adapter.on("error", () => {
+            order.push("error");
+        });
+        adapter.on("close", () => {
+            order.push("close");
+        });
+        adapter.on("data", () => {});
+
+        tls.emit("error", new TlsError("alert")); // the one error
+        await tick();
+        tls.rejectRead(new Error("pump failure")); // contributes the one close
+        await tick();
+        tls.emit("close"); // real-stack FIN afterwards — suppressed duplicate
+        await tick();
+
+        expect(order).toEqual(["error", "close"]);
+    });
+
+    it("forwarded close, then pump rejection: exactly one close, no error", async () => {
+        const tls = new ScriptedTls();
+        const adapter = new TlsTransportAdapter(tls);
+        const order: string[] = [];
+        adapter.on("error", () => {
+            order.push("error");
+        });
+        adapter.on("close", () => {
+            order.push("close");
+        });
+        adapter.on("data", () => {});
+
+        tls.emit("close"); // the one close — forwarded (clean shape)
+        await tick();
+        tls.rejectRead(new Error("post-close pump rejection")); // emits nothing
+        await tick();
+        await tick();
+
+        expect(order).toEqual(["close"]);
+    });
+
     it("re-attaching while the pump is still draining its in-flight read starts no second pump", async () => {
         const tls = new ScriptedTls();
         const adapter = new TlsTransportAdapter(tls);
