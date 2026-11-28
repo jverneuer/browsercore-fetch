@@ -13,10 +13,16 @@
  * connection, and a tunneled connection is never reused for another
  * origin/proxy pair.
  *
- * The pool also tracks the underlying transport per entry so a timed-out or
- * aborted request can force-close the transport directly (the connection's own
- * graceful `close()` blocks on in-flight requests, which would deadlock against
- * a peer that never replies).
+ * Every connection carries its own underlying transport (`rawTransport` on
+ * the {@link PooledConnection}), and `release`/`teardown` operate on the
+ * BORROWED connection rather than on the key: a request that fails therefore
+ * force-closes exactly the socket it was using, and a connection established
+ * while the key was already occupied never overwrites that entry — it is
+ * handed to its caller as a one-shot (never pooled) and retired when the
+ * caller returns it. This is what keeps concurrent establishments for the
+ * same key free of orphaned or wrongly evicted connections. (The connection's
+ * graceful `close()` blocks on in-flight requests, which would deadlock
+ * against a peer that never replies — hence the raw force-close.)
  *
  * Server-initiated closes are evicted immediately: the pool subscribes to the
  * tracked transport's `close` event, and a close while the entry is still
@@ -32,9 +38,10 @@
  * never be handed out (browsers check socket liveness at handout) and its
  * adapter's `close` event evicts it like a raw close does. Plain-`http:` and
  * test-seam entries carry the raw transport as their effective transport, so
- * both checks collapse into the pre-existing behaviour there.
+ * both checks collapse into one surface there.
  */
 
+import type { PrefacePingOptions } from "@browsercore/http2";
 import type { Transport } from "@browsercore/transport";
 import type {
     Clock,
@@ -126,6 +133,17 @@ export interface PoolOptions {
      */
     trustAnchors?: readonly Uint8Array[];
     /**
+     * Opt-in preface-PING connection check for HTTP/2 connections, threaded
+     * verbatim to `connectHttp2` (Chromium's MaybeSendPrefacePing: before a
+     * request's HEADERS or non-empty DATA, a PING is written when no frame
+     * has been read for `idleMs`, and `hungMs` of read silence after it tears
+     * the connection down). Absent → the key is omitted from the Http2Options
+     * and the check stays OFF. Client-level: connections are pooled per
+     * client, so the value lives exactly as long as the connections it
+     * configures.
+     */
+    prefacePing?: PrefacePingOptions;
+    /**
      * Test seam: override how the transport for an origin is established.
      * When provided, this is called instead of opening a real TCP transport +
      * TLS handshake. It must return a {@link Transport} that speaks the bytes
@@ -140,21 +158,37 @@ export interface PoolOptions {
 }
 
 /**
- * The connection pool surface the client orchestrates against. `release`
- * returns a borrowed connection to the pool (restarting its idle timer);
- * `teardown` force-closes the transport and evicts the entry.
+ * The connection pool surface the client orchestrates against. Every borrow
+ * (a {@link PooledConnection} from {@link ConnectionPool.getConnection}) must
+ * come back through exactly one of `release` or `teardown`, WITH the
+ * connection object — the pool acts on that connection's identity, never on
+ * the pool key alone, so a request can never close or evict a different
+ * connection that now occupies its key.
  */
 export interface ConnectionPool {
     /**
      * Get or establish a connection for the given URL + profile. When
      * `proxy` is set the connection is tunneled through it and pooled under
-     * the origin+proxy key.
+     * the origin+proxy key. When the key is already occupied by a live
+     * connection established concurrently, the fresh dial is returned to the
+     * caller WITHOUT being pooled (a one-shot: `release`/`teardown` retire
+     * it) so the occupied entry is never overwritten.
      */
     getConnection(url: ParsedUrl, profileId: ProfileId | undefined, proxy?: ProxyConfig): Promise<PooledConnection>;
-    /** Return a borrowed connection to the pool (restart its idle timer). */
-    release(url: ParsedUrl, proxy?: ProxyConfig): void;
-    /** Force-close the transport for a pooled entry and evict it. */
-    teardown(url: ParsedUrl, proxy?: ProxyConfig): void;
+    /**
+     * Return a borrowed connection to the pool. When the connection is still
+     * the pooled entry for its key, its idle timer restarts; when it is not
+     * (a one-shot from a lost establish race, or an entry that died or was
+     * replaced while borrowed) the connection is closed — it has no pool
+     * entry to return to.
+     */
+    release(url: ParsedUrl, proxy: ProxyConfig | undefined, pooled: PooledConnection): void;
+    /**
+     * Force-close the borrowed connection's own raw transport and evict its
+     * pool entry — but only that connection's: a newer connection pooled
+     * under the same key stays untouched.
+     */
+    teardown(url: ParsedUrl, proxy: ProxyConfig | undefined, pooled: PooledConnection): void;
     /** Close and evict every pooled connection. */
     drain(): Promise<void>;
 }
@@ -183,6 +217,18 @@ async function closePooled(pooled: PooledConnection): Promise<void> {
 }
 
 /**
+ * Retire a borrowed connection that has no pool entry to return to: a
+ * one-shot from a lost establish race, or an entry that was discarded,
+ * evicted or torn down while borrowed. Graceful close — the request is
+ * over, so nothing needs force-unblocking, and the connection may still
+ * be healthy. Errors are ignored: a close failure cannot resurrect the
+ * retired connection, and `release` has no caller awaiting a result.
+ */
+function retireUnpooled(pooled: PooledConnection): void {
+    void closePooled(pooled).catch(() => {});
+}
+
+/**
  * Create a {@link ConnectionPool}. `lookupProfile` is injected so the pool stays
  * decoupled from the profiles package's import path.
  */
@@ -196,12 +242,6 @@ export function createPool(
     // never NodeJS.Timeout (audit #6: the pool's timers arm on the injected
     // canonical Clock, so the handle type is whatever that Clock hands back).
     const idleTimers = new Map<PoolKey, TimerHandle>();
-    /**
-     * The underlying transport for each pooled connection, keyed by pool key.
-     * Tracked separately from the pooled connection (which only exposes its
-     * protocol handle) so a timed-out/aborted request can force-close it.
-     */
-    const poolTransports = new Map<PoolKey, Transport>();
     const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     // The client resolves the Clock once and threads it in; direct createPool
     // callers fall back to the systemClock default (audit #6).
@@ -239,7 +279,6 @@ export function createPool(
     /** Evict one pooled connection: clear its timer, close it, drop it. */
     async function evict(key: PoolKey): Promise<void> {
         clearIdleTimer(key);
-        poolTransports.delete(key);
         const pooled = pool.get(key);
         pool.delete(key);
         if (pooled !== undefined) {
@@ -248,29 +287,34 @@ export function createPool(
     }
 
     /**
-     * Tear a connection down outside the normal request lifecycle — used by
-     * the timeout and abort paths. We force-close the *transport* rather than
-     * the connection's graceful close(): an HTTP/1.1 close() blocks until
-     * in-flight requests drain, but a request whose peer never replies will
-     * never drain while the transport stays open. Closing the transport
-     * unblocks the request (its read rejects), letting teardown complete.
+     * Tear a BORROWED connection down outside the normal request lifecycle —
+     * used by the timeout and abort paths. We force-close the borrowed
+     * connection's OWN raw transport rather than its graceful close(): an
+     * HTTP/1.1 close() blocks until in-flight requests drain, but a request
+     * whose peer never replies will never drain while the transport stays
+     * open. Closing the raw dial (not the TLS adapter above it) keeps the
+     * force abrupt — a TLS close_notify queues behind pending writes, which
+     * is exactly what a hung peer can stall. The close unblocks the request
+     * (its read rejects), letting teardown complete.
+     *
+     * Identity, not key: the pool entry is evicted only when it is still the
+     * borrowed connection. A connection a concurrent establish pooled under
+     * this key in the meantime is a different socket and stays untouched.
      */
-    function teardownKey(key: PoolKey): void {
-        clearIdleTimer(key);
-        const transport = poolTransports.get(key);
-        poolTransports.delete(key);
-        pool.delete(key);
-        if (transport !== undefined) {
-            void transport.close();
+    function teardownBorrowed(key: PoolKey, pooled: PooledConnection): void {
+        void pooled.rawTransport.close();
+        if (pool.get(key) === pooled) {
+            clearIdleTimer(key);
+            pool.delete(key);
         }
     }
 
     /**
-     * Drop a dead pool entry: clear its idle timer and remove the entry +
-     * its tracked transport, guarded by identity so a late trigger can never
-     * remove a NEWER entry re-established under the same key. Two triggers:
-     * the transport `close` watcher (server-initiated close while pooled) and
-     * the take path (entry found dead at getConnection time).
+     * Drop a dead pool entry: clear its idle timer and remove the entry,
+     * guarded by identity so a late trigger can never remove a NEWER entry
+     * re-established under the same key. Two triggers: the transport `close`
+     * watcher (server-initiated close while pooled) and the take path (entry
+     * found dead at getConnection time).
      *
      * The protocol connection is deliberately NOT closed here: its transport
      * already died (the protocol layer tears itself down on transport close),
@@ -278,11 +322,8 @@ export function createPool(
      * fail fast. Dropping the entry makes it unreachable; GC reclaims it once
      * any in-flight dispatch has settled.
      */
-    function discardDeadEntry(key: PoolKey, transport: Transport | undefined, pooled: PooledConnection): void {
+    function discardDeadEntry(key: PoolKey, pooled: PooledConnection): void {
         clearIdleTimer(key);
-        if (poolTransports.get(key) === transport) {
-            poolTransports.delete(key);
-        }
         if (pool.get(key) === pooled) {
             pool.delete(key);
         }
@@ -300,14 +341,61 @@ export function createPool(
      */
     function watchTransportClose(key: PoolKey, transport: Transport, pooled: PooledConnection): void {
         transport.on("close", () => {
-            discardDeadEntry(key, transport, pooled);
+            discardDeadEntry(key, pooled);
         });
     }
 
     /**
-     * Establish + pool a new connection, returning it. The transport is opened
-     * exactly once and reused for both the protocol handshake and the pool's
-     * own transport map (so teardown can force-close the same socket).
+     * Store a freshly established connection under its key — unless a
+     * concurrent establish for the same key completed while this dial was in
+     * flight and its entry is still live. In that race the first completer
+     * stores and the second completer loses; the check and the store run
+     * synchronously (no await between them), so the order is deterministic.
+     *
+     * The loser's connection is handed to its caller anyway (the caller is
+     * about to dispatch and needs A connection) but is deliberately NOT
+     * pooled and NOT closed here: overwriting the live entry would orphan it,
+     * closing it would waste a healthy socket, and pooling a second entry is
+     * impossible (one entry per key). Instead it travels as a one-shot — the
+     * caller's `release`/`teardown` retire it (identity mismatch → close), so
+     * it can never leak, and the pool never hands one connection to two
+     * concurrent HTTP/1.1 requests (http1 has no stream multiplexing;
+     * concurrent request() calls on one connection would interleave response
+     * bytes).
+     */
+    function storeEstablished(key: PoolKey, pooled: PooledConnection, rawTransport: Transport): void {
+        const incumbent = pool.get(key);
+        if (incumbent !== undefined) {
+            if (isTransportOpen(incumbent.rawTransport) && isTransportOpen(incumbent.transport)) {
+                // Live newer entry occupies the key: leave it and leave ours
+                // unpooled. The watchers and idle timer below are for stored
+                // entries only — a one-shot needs none (there is nothing to
+                // evict and no idle period to bound).
+                return;
+            }
+            discardDeadEntry(key, incumbent);
+        }
+        pool.set(key, pooled);
+        // The tracked transport is the bottom of this entry's stack (raw TCP,
+        // tunneled proxy stream, or the test-seam factory transport) — the
+        // layer that observes the server closing the socket.
+        watchTransportClose(key, rawTransport, pooled);
+        // The EFFECTIVE transport (TLS adapter for https:, the raw dial
+        // itself otherwise) watches too: a TLS stream can die with no
+        // TCP-level close on the raw socket, and its close event must evict
+        // the idle entry exactly like a raw close does. Same object on the
+        // plain paths — skip the duplicate registration.
+        if (pooled.transport !== rawTransport) {
+            watchTransportClose(key, pooled.transport, pooled);
+        }
+        startIdleTimer(key);
+    }
+
+    /**
+     * Establish a new connection for the given key, returning it. The
+     * transport is opened exactly once and reused for both the protocol
+     * handshake and the pooled entry's raw-transport surface (so teardown can
+     * force-close the same socket).
      *
      * Establishment paths:
      * - `transportFactory` set (test seam) — the factory replaces everything
@@ -372,11 +460,12 @@ export function createPool(
                             "Pass crypto via PoolOptions or provide a Platform.",
                     );
                 }
-                // trustAnchors (opt-in chain verification) threads on BOTH
-                // https dial paths — direct and proxied — so a proxied
-                // connection verifies the origin's chain exactly like a
-                // direct one (TLS ends at the origin).
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors);
+                // trustAnchors (opt-in chain verification) and prefacePing
+                // (opt-in h2 preface PING) thread on BOTH https dial paths —
+                // direct and proxied — so a proxied connection verifies the
+                // origin's chain exactly like a direct one (TLS ends at the
+                // origin) and pings like a direct one too.
+                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing);
             }
         } else {
             // openProxiedTransport throws a clear error when the net adapter
@@ -398,25 +487,12 @@ export function createPool(
                 }
                 // TLS terminates at the ORIGIN, not the proxy — serverName stays
                 // the origin host and the handshake runs over the tunneled stream.
-                // trustAnchors threads here too (see the direct path above).
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors);
+                // trustAnchors + prefacePing thread here too (see the direct
+                // path above).
+                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing);
             }
         }
-        poolTransports.set(key, transport);
-        pool.set(key, pooled);
-        // The tracked transport is the bottom of this entry's stack (raw TCP,
-        // tunneled proxy stream, or the test-seam factory transport) — the
-        // layer that observes the server closing the socket.
-        watchTransportClose(key, transport, pooled);
-        // The EFFECTIVE transport (TLS adapter for https:, the raw dial
-        // itself otherwise) watches too: a TLS stream can die with no
-        // TCP-level close on the raw socket, and its close event must evict
-        // the idle entry exactly like a raw close does. Same object on the
-        // plain paths — skip the duplicate registration.
-        if (pooled.transport !== transport) {
-            watchTransportClose(key, pooled.transport, pooled);
-        }
-        startIdleTimer(key);
+        storeEstablished(key, pooled, transport);
         return pooled;
     }
 
@@ -425,13 +501,12 @@ export function createPool(
             const key = poolKey(url, proxy);
             const existing = pool.get(key);
             if (existing !== undefined) {
-                const transport = poolTransports.get(key);
                 // Liveness at handout, on BOTH surfaces: the raw dial (socket
                 // closed between release and this take) and the EFFECTIVE
                 // transport (TLS stream dead while the raw socket still
                 // looks open — browsers never reuse a socket they know is
                 // dead, so neither do we).
-                if (isTransportOpen(transport) && isTransportOpen(existing.transport)) {
+                if (isTransportOpen(existing.rawTransport) && isTransportOpen(existing.transport)) {
                     // The connection is now in use — stop its idle TTL so it is not
                     // evicted mid-request. It is restarted when returned to the pool.
                     clearIdleTimer(key);
@@ -453,22 +528,33 @@ export function createPool(
                 // gets one transparent redial inside the SAME take and never
                 // sees the dead connection. No await has run since the pool.get
                 // above, so this discard cannot race another pool mutation.
-                discardDeadEntry(key, transport, existing);
+                discardDeadEntry(key, existing);
             }
             const profile = profileId === undefined ? fallbackProfile : (lookupProfile(profileId) ?? fallbackProfile);
             const pooled = await establishAndStore(url, profile, proxy);
             return pooled;
         },
-        release(url: ParsedUrl, proxy?: ProxyConfig): void {
-            startIdleTimer(poolKey(url, proxy));
+        release(url: ParsedUrl, proxy: ProxyConfig | undefined, pooled: PooledConnection): void {
+            const key = poolKey(url, proxy);
+            if (pool.get(key) === pooled) {
+                // The borrowed connection is still the pooled entry: restart
+                // its idle TTL. The timer tracks the entry, so a connection
+                // that lost its entry (dead-discard, replace, teardown) can
+                // never re-arm a timer that belongs to a NEWER connection.
+                startIdleTimer(key);
+                return;
+            }
+            // Not the pooled entry: a one-shot from a lost establish race, or
+            // an entry that died or was replaced while borrowed. Either way
+            // there is no entry to return to — retire the connection.
+            retireUnpooled(pooled);
         },
-        teardown(url: ParsedUrl, proxy?: ProxyConfig): void {
-            teardownKey(poolKey(url, proxy));
+        teardown(url: ParsedUrl, proxy: ProxyConfig | undefined, pooled: PooledConnection): void {
+            teardownBorrowed(poolKey(url, proxy), pooled);
         },
         async drain(): Promise<void> {
             const entries = Array.from(pool.entries());
             pool.clear();
-            poolTransports.clear();
             for (const timer of idleTimers.values()) {
                 clock.clearTimeout(timer);
             }

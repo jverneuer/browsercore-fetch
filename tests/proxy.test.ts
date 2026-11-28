@@ -480,7 +480,7 @@ describe("pool — proxy-aware connection reuse", () => {
         const { pool, dials } = makePool({});
         try {
             const first = await pool.getConnection(parseUrl("http://example.com/a"), undefined, PROXY_A);
-            pool.release(parseUrl("http://example.com/a"), PROXY_A);
+            pool.release(parseUrl("http://example.com/a"), PROXY_A, first);
             const second = await pool.getConnection(parseUrl("http://example.com/b"), undefined, PROXY_A);
             expect(second).toBe(first);
             expect(dials).toHaveLength(1);
@@ -493,7 +493,7 @@ describe("pool — proxy-aware connection reuse", () => {
         const { pool, dials, transports } = makePool({});
         try {
             const viaA = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);
-            pool.release(parseUrl("http://example.com/"), PROXY_A);
+            pool.release(parseUrl("http://example.com/"), PROXY_A, viaA);
             const viaB = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_B);
             expect(viaA).not.toBe(viaB);
             expect(dials).toEqual([
@@ -512,7 +512,7 @@ describe("pool — proxy-aware connection reuse", () => {
         const authed: ProxyConfig = { scheme: "http", host: "proxy-a.test", port: 8080, username: "alice", password: "wonder" };
         try {
             const anonConn = await pool.getConnection(parseUrl("http://example.com/"), undefined, anon);
-            pool.release(parseUrl("http://example.com/"), anon);
+            pool.release(parseUrl("http://example.com/"), anon, anonConn);
             const authedConn = await pool.getConnection(parseUrl("http://example.com/"), undefined, authed);
             expect(authedConn).not.toBe(anonConn);
             expect(dials).toHaveLength(2);
@@ -525,7 +525,7 @@ describe("pool — proxy-aware connection reuse", () => {
         const { pool, dials } = makePool({});
         try {
             const proxied = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);
-            pool.release(parseUrl("http://example.com/"), PROXY_A);
+            pool.release(parseUrl("http://example.com/"), PROXY_A, proxied);
             const direct = await pool.getConnection(parseUrl("http://example.com/"), undefined, undefined);
             expect(direct).not.toBe(proxied);
             expect(dials).toEqual([
@@ -541,11 +541,11 @@ describe("pool — proxy-aware connection reuse", () => {
         const { pool, dials, transports } = makePool({});
         try {
             const viaA = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);
-            pool.release(parseUrl("http://example.com/"), PROXY_A);
-            await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_B);
-            pool.release(parseUrl("http://example.com/"), PROXY_B);
+            pool.release(parseUrl("http://example.com/"), PROXY_A, viaA);
+            const viaB = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_B);
+            pool.release(parseUrl("http://example.com/"), PROXY_B, viaB);
 
-            pool.teardown(parseUrl("http://example.com/"), PROXY_A);
+            pool.teardown(parseUrl("http://example.com/"), PROXY_A, viaA);
             expect(transports[0]?.closed).toBe(true);
             expect(transports[1]?.closed).toBe(false);
 
@@ -561,8 +561,8 @@ describe("pool — proxy-aware connection reuse", () => {
     it("applies idle eviction to tunneled connections like any other", async () => {
         const { pool, dials } = makePool({ idleTimeoutMs: 40 });
         try {
-            await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);
-            pool.release(parseUrl("http://example.com/"), PROXY_A);
+            const first = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);
+            pool.release(parseUrl("http://example.com/"), PROXY_A, first);
             await new Promise((resolve) => setTimeout(resolve, 90));
             // Evicted after idling — a new acquire re-dials the proxy.
             await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);

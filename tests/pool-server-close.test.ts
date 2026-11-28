@@ -450,7 +450,7 @@ describe("pool — server-closed idle connections are evicted (#72)", () => {
         const { pool, dials, clientTransports } = makePool({});
         try {
             const first = await pool.getConnection(parseUrl("http://example.com/"), undefined);
-            pool.release(parseUrl("http://example.com/"));
+            pool.release(parseUrl("http://example.com/"), undefined, first);
             expect(dials).toHaveLength(1);
 
             // The server drops the idle connection: the client transport sees
@@ -470,7 +470,7 @@ describe("pool — server-closed idle connections are evicted (#72)", () => {
         const { pool, dials, clientTransports } = makePool({});
         try {
             const first = await pool.getConnection(parseUrl("http://example.com/"), undefined);
-            pool.release(parseUrl("http://example.com/"));
+            pool.release(parseUrl("http://example.com/"), undefined, first);
 
             // State flipped to remote_close but NO close event was delivered —
             // the watcher cannot have fired; only the take-path check saves us.
@@ -490,11 +490,11 @@ describe("pool — server-closed idle connections are evicted (#72)", () => {
         const { pool, dials, clientTransports } = makePool({});
         try {
             const viaA = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_A);
-            pool.release(parseUrl("http://example.com/"), PROXY_A);
+            pool.release(parseUrl("http://example.com/"), PROXY_A, viaA);
             const viaB = await pool.getConnection(parseUrl("http://example.com/"), undefined, PROXY_B);
-            pool.release(parseUrl("http://example.com/"), PROXY_B);
+            pool.release(parseUrl("http://example.com/"), PROXY_B, viaB);
             const direct = await pool.getConnection(parseUrl("http://example.com/"), undefined);
-            pool.release(parseUrl("http://example.com/"));
+            pool.release(parseUrl("http://example.com/"), undefined, direct);
             expect(dials).toHaveLength(3);
 
             // The proxy-A connection dies. Its key includes the proxy identity,
@@ -519,8 +519,8 @@ describe("pool — server-closed idle connections are evicted (#72)", () => {
         try {
             // Idle eviction: the pool closes the conn itself (close event
             // fires after the maps are cleared — the watcher must no-op).
-            await pool.getConnection(parseUrl("http://example.com/"), undefined);
-            pool.release(parseUrl("http://example.com/"));
+            const idle = await pool.getConnection(parseUrl("http://example.com/"), undefined);
+            pool.release(parseUrl("http://example.com/"), undefined, idle);
             await new Promise((resolve) => setTimeout(resolve, 90));
             expect(clientTransports[0]?.state.state).toBe("closed");
             await pool.getConnection(parseUrl("http://example.com/"), undefined);

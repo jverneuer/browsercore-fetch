@@ -32,6 +32,7 @@ import type {
 import { createCookieJar, CookieDomainError, type CookieJar } from "@browsercore/cookies";
 import { getProfile, type BrowserProfile } from "@browsercore/profiles";
 import { AbortError, FetchConfigError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
+import type { PrefacePingOptions } from "@browsercore/http2";
 import { dispatchHttp1, dispatchHttp2, type PooledConnection } from "./dispatch.js";
 import { createPool, type ConnectionPool, type PoolOptions } from "./pool.js";
 import {
@@ -170,6 +171,30 @@ export interface FetchClientOptions {
      * create a second client instead.
      */
     readonly trustAnchors?: readonly Uint8Array[];
+    /**
+     * Opt-in HTTP/2 preface-PING connection check — the `prefacePing` option
+     * of `connectHttp2` (present in @browsercore/http2 since 0.2.16),
+     * threaded verbatim onto every h2 connection this client establishes.
+     * Chromium's MaybeSendPrefacePing: before the connection writes a
+     * request's HEADERS frame (or a non-empty DATA frame), if no frame has
+     * been READ for `idleMs` it first writes a PING and continues
+     * immediately — the ACK is not awaited; if nothing is then read for
+     * `hungMs`, the connection is torn down and every in-flight request
+     * rejects with `Http2PingTimeoutError` (Chromium's ERR_HTTP2_PING_FAILED).
+     * A connection the server has silently closed is therefore discovered
+     * before a request is written to it, matching the connection-health
+     * check browsers run on idle reuse.
+     *
+     * Absent/undefined → OFF, the default (zero wire change); `{}` → ON with
+     * both thresholds at their http2 defaults (10 000 ms each — Chromium's
+     * kDefaultConnectionAtRiskOfLossSeconds / kHungIntervalSeconds). Only
+     * HTTP/2 connections are affected; HTTP/1.1 has no equivalent frame.
+     *
+     * CLIENT-LEVEL ONLY by design: a per-request override would need its own
+     * connection-pool key, so there is deliberately no per-request option —
+     * create a second client instead.
+     */
+    readonly prefacePing?: PrefacePingOptions;
     /**
      * Test seam: override how the transport for an origin is established.
      * When provided, this is called instead of opening a real TCP transport +
@@ -458,6 +483,12 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     if (resolvedTrustAnchors !== undefined) {
         poolOptions.trustAnchors = resolvedTrustAnchors;
     }
+    // Conditional assignment keeps `prefacePing` ABSENT (not `undefined`)
+    // under exactOptionalPropertyTypes when the option is off — the pool and
+    // the http2 layer then see today's shape exactly (check OFF).
+    if (options?.prefacePing !== undefined) {
+        poolOptions.prefacePing = options.prefacePing;
+    }
     if (options?.transportFactory !== undefined) {
         poolOptions.transportFactory = options.transportFactory;
     }
@@ -507,7 +538,10 @@ export function createClient(options?: FetchClientOptions): FetchClient {
             }
             settled = true;
             if (pooledRef !== undefined) {
-                pool.teardown(url, proxy);
+                // Identity-based: the failing request force-closes the
+                // connection IT borrowed — never whatever occupies the pool
+                // key by the time the error settles.
+                pool.teardown(url, proxy, pooledRef);
             }
             rejectDispatch?.(err);
         };
@@ -579,7 +613,13 @@ export function createClient(options?: FetchClientOptions): FetchClient {
             responseStarted: boolean,
             error?: Error,
         ): boolean => {
-            pool.teardown(url, proxy);
+            if (pooledRef !== undefined) {
+                // Identity-based: tear down the attempt's OWN connection (see
+                // finishWithError). No pooledRef → the take itself failed and
+                // there is nothing to tear down; the key's current occupant —
+                // if any — belongs to another request.
+                pool.teardown(url, proxy, pooledRef);
+            }
             pooledRef = undefined;
             consumeBudget(decision.budgetClass);
             emitResend(decision, attempt, protocol, reused, responseStarted, error);
@@ -634,7 +674,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                             // eslint-disable-next-line no-await-in-loop
                             const pooled = await pool.getConnection(url, profileId, proxy);
                             if (settled) {
-                                pool.release(url, proxy);
+                                pool.release(url, proxy, pooled);
                                 return;
                             }
                             pooledRef = pooled;
@@ -731,7 +771,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                                 return;
                             }
                             settled = true;
-                            pool.release(url, proxy);
+                            pool.release(url, proxy, pooled);
                             resolve(response);
                             return;
                         } catch (rawError) {

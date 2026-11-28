@@ -136,7 +136,7 @@ describe("pool — silent TLS death while idle", () => {
             const firstConn = asHttp1(first);
             expect(dials).toHaveLength(1);
             expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
-            pool.release(target);
+            pool.release(target, undefined, first);
 
             // The TLS stream dies SILENTLY while the entry sits idle: the
             // pump's read rejects and NOTHING is emitted by the TLS
@@ -164,7 +164,7 @@ describe("pool — silent TLS death while idle", () => {
             const first = await pool.getConnection(target, undefined);
             const firstConn = asHttp1(first);
             expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
-            pool.release(target);
+            pool.release(target, undefined, first);
 
             dials[0]!.rejectRead(new Error("tls stream died silently"));
             await tick();
@@ -186,7 +186,7 @@ describe("pool — silent TLS death while idle", () => {
             const first = await pool.getConnection(target, undefined);
             const firstConn = asHttp1(first);
             expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
-            pool.release(target);
+            pool.release(target, undefined, first);
 
             // Death WITHOUT any event: the TLS state flips to closed
             // silently and the pump's outstanding read is left untouched —

@@ -361,9 +361,9 @@ describe("pool idle eviction on an injected Clock", () => {
         );
         const url = parseUrl("http://example.com/");
         try {
-            await pool.getConnection(url, undefined);
+            const conn = await pool.getConnection(url, undefined);
             expect(transports).toHaveLength(1);
-            pool.release(url);
+            pool.release(url, undefined, conn);
             // Armed twice (establish + release-reset) but exactly ONE timer
             // is live — the reset cancelled the establish-time arming.
             expect(clock.arms).toEqual([300, 300]);
@@ -406,12 +406,12 @@ describe("pool idle eviction on an injected Clock", () => {
         );
         const url = parseUrl("http://example.com/");
         try {
-            await pool.getConnection(url, undefined);
-            pool.release(url);
+            const first = await pool.getConnection(url, undefined);
+            pool.release(url, undefined, first);
             clock.advance(200);
             // Take + release inside the window: the deadline restarts from HERE.
-            await pool.getConnection(url, undefined);
-            pool.release(url);
+            const second = await pool.getConnection(url, undefined);
+            pool.release(url, undefined, second);
 
             clock.advance(299);
             await drain();
@@ -439,8 +439,8 @@ describe("pool idle eviction on an injected Clock", () => {
             fallbackProfile(),
         );
         const url = parseUrl("http://example.com/");
-        await pool.getConnection(url, undefined);
-        pool.release(url);
+        const conn = await pool.getConnection(url, undefined);
+        pool.release(url, undefined, conn);
         expect(clock.pendingCount).toBe(1);
         await pool.drain();
         clock.advance(1_000_000);
