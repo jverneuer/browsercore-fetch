@@ -112,9 +112,17 @@ export class TlsTransportAdapter implements Transport {
         return result.payload;
     }
 
-    /** Send close_notify and close the underlying TLS transport. */
-    public close(reason?: CloseReason): Promise<void> {
-        void reason;
+    /**
+     * Send close_notify and close the underlying TLS transport.
+     *
+     * The Transport contract passes the close reason (why the HTTP layer is
+     * closing), but TlsConnection.close() initiates a deliberate close_notify
+     * exchange that carries no application-level reason on the wire, so there
+     * is nothing to forward. The parameter still exists because dropping it
+     * would widen this method away from the Transport signature every caller
+     * and test programs against.
+     */
+    public close(_reason?: CloseReason): Promise<void> {
         return this.tls.close();
     }
 }
