@@ -419,6 +419,16 @@ export function createPool(
                     // The connection is now in use — stop its idle TTL so it is not
                     // evicted mid-request. It is restarted when returned to the pool.
                     clearIdleTimer(key);
+                    // This handout IS a reuse: an entry in the pool got there by
+                    // a previous request releasing it, so the taker is speaking
+                    // on a keep-alive connection that already served traffic.
+                    // That is the stale-connection-resend precondition (Chromium's
+                    // stream_->IsConnectionReused(), http_network_transaction.cc
+                    // ShouldResendRequest) — the flag lives on the connection
+                    // itself (see PooledConnection doc) and only the pool writes
+                    // it, monotonic false → true. A fresh dial below never sets
+                    // it, so the dispatch loop can tell the two apart.
+                    existing.reused = true;
                     return existing;
                 }
                 // Dead entry: the server closed the connection between release

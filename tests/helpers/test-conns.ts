@@ -89,6 +89,9 @@ export function pooledHttp1(id: string, onClose?: OnFakeClose): PooledConnection
         id: id as Http1ConnectionId,
         conn: fakeHttp1Conn(id, onClose),
         transport: fakeTransport(),
+        // A freshly established connection is never "reused" — only the real
+        // pool flips this at handout (see PooledConnection doc in dispatch.ts).
+        reused: false,
     };
 }
 
@@ -99,5 +102,8 @@ export function pooledHttp2(id: string, onClose?: OnFakeClose): PooledConnection
         id,
         conn: fakeHttp2Conn(id, onClose),
         transport: fakeTransport(),
+        // A freshly established connection is never "reused" — only the real
+        // pool flips this at handout (see PooledConnection doc in dispatch.ts).
+        reused: false,
     };
 }

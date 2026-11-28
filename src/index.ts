@@ -26,6 +26,28 @@ export type {
     RedirectPolicy,
 } from "./types.js";
 
+// The stale-connection resend surface: the event name + payload consumers
+// subscribe to on the injected EventProvider, and the decision type the
+// classifier returns (src/retry.ts — Chromium's ShouldResendRequest rule set).
+export {
+    MAX_RESENDS_ON_CONNECTION_ERRORS,
+    MAX_RESENDS_ON_REQUEST_TIMEOUT,
+    MAX_RESENDS_REFUSED_STREAM,
+    REQUEST_RESEND_EVENT,
+} from "./retry.js";
+export type {
+    RequestResendEvent,
+    RequestResendEventName,
+    ResendAttemptOutcome,
+    ResendBudgetClass,
+    ResendBudgetsUsed,
+    ResendClassificationInput,
+    ResendDecision,
+    ResendReturnReason,
+    ResendRetryReason,
+    WireProtocol,
+} from "./retry.js";
+
 // The option-shape types FetchOptions/FetchClientOptions speak in, re-exported
 // from their CANONICAL home (@browsercore/contracts — audit #3): consumers
 // configure `proxy`/`profile`/`clock` without depending on the sibling
@@ -75,6 +97,11 @@ export function fetch(input: string, options?: FetchOptions, platform?: Platform
         // createClient path — the per-request copy below lands on the same
         // value either way, but the constructed client must not diverge.
         defaults.proxy = options.proxy;
+    }
+    if (options?.retryOnStaleConnection !== undefined) {
+        // Same precedence as createClient: the client default mirrors the
+        // request value, the request option still wins when present.
+        defaults.retryOnStaleConnection = options.retryOnStaleConnection;
     }
     if (platform !== undefined) {
         defaults.platform = platform;

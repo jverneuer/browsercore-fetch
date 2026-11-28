@@ -106,6 +106,79 @@ that would otherwise take an already-dead connection redials transparently
 within the same request. Client-initiated closes (`client.close()`) and idle
 eviction are unaffected.
 
+### Resending on a stale connection
+
+A request that fails on a REUSED keep-alive connection before ANY response
+headers is transparently resent on a fresh connection, with byte-identical
+bytes. This is the browser's specified behaviour — Chromium 140.0.7339.100,
+`net/http/http_network_transaction.cc`:
+
+```cpp
+bool HttpNetworkTransaction::ShouldResendRequest() const {
+  bool connection_is_proven = stream_->IsConnectionReused();
+  bool has_received_headers = GetResponseHeaders() != nullptr;
+  // NOTE: we resend a request only if we reused a keep-alive connection.
+  // This automatically prevents an infinite resend loop because we'll run
+  // out of the cached keep-alive connections eventually.
+  return connection_is_proven && !has_received_headers;
+}
+```
+
+The rule, in plain words:
+
+- **When**: the request ran on a pooled connection the pool had handed out
+  before (a "reused" connection — the pool reports this per take, mirroring
+  Chromium's `IsConnectionReused()`), nothing was received — no final response
+  headers AND no informational 1xx — and the failure is a connection failure:
+  HTTP/1.1's `ConnectionClosedError` (transport closed with no or partial
+  headers, write on a dead connection, request refused on an already-closed
+  connection), or on HTTP/2 a graceful GOAWAY (`NO_ERROR`), RST_STREAM with
+  `REFUSED_STREAM`, the preface-ping failure, or the session's transport/TLS
+  death. "Nothing received" is observed per protocol through a hook: HTTP/1.1's
+  `onInformationalResponse` fires for each interim 1xx (a `100 Continue` or
+  `103 Early Hints`) drained before the final response, HTTP/2's
+  `onResponseHeaders` fires when a response HEADERS block is decoded — and
+  after either has fired, Chromium's `HasReceivedResponse()` is true (a 1xx
+  resets `response_.headers` non-null, http_network_transaction.cc ≈1676), so
+  a death after it SURFACES instead of resending.
+- **Any method**: POST/PUT/DELETE resend exactly like GET (Chromium's
+  `ResetConnectionAndRequestForResend` rebuilds the request from the same data
+  without re-evaluating cookies). The wire request is built once per request —
+  headers including the Cookie header and body bytes — and the SAME bytes are
+  sent on the fresh connection. Set-Cookie is handled only on the response
+  that is finally returned. A failure on a FRESH connection, or after response
+  headers (HTTP/1.1's `ResponseTruncatedError`), always surfaces.
+- **Budgets** (per request): connection-error resends cap at
+  `MAX_RESENDS_ON_CONNECTION_ERRORS = 50` (Chromium's historical
+  `kMaxRetryAttemptsOnConnectionErrors`; in practice self-limiting, because a
+  resent request lands on a fresh connection, which is never "reused"). The
+  HTTP/2 refused-stream class (graceful GOAWAY, `REFUSED_STREAM`, ping
+  failure — Chromium's `ERR_HTTP2_SERVER_REFUSED_STREAM` /
+  `ERR_HTTP2_PING_FAILED`, retried with NO reuse precondition) caps at
+  `MAX_RESENDS_REFUSED_STREAM = 2` (Chromium's `kMaxRetryAttempts`). Non-graceful
+  GOAWAY (any other code), `RST_STREAM` with any other code, frame/HPACK
+  failures, timeouts and aborts are never resent.
+- **408**: a 408 response on a REUSED HTTP/1.1 connection triggers exactly one
+  resend (the connection is closed first); on a fresh connection or on HTTP/2
+  the 408 is returned to the caller (Chromium: "retry the request for HTTP/1.1
+  but not HTTP/2 or QUIC because those multiplex requests and have no need for
+  408").
+- **Timeout is per attempt**: `timeoutMs` applies to each attempt; a resent
+  request gets a fresh full window. The abort signal is honoured between
+  attempts — an aborted request is never resent.
+- **Redirects are unaffected**: the resend happens inside the per-hop
+  dispatch, before redirect handling sees anything.
+- **Opt-out**: `retryOnStaleConnection: false` — on the client
+  (`FetchClientOptions`) or per request (`FetchOptions`, request wins when
+  present). `false` pins the old behaviour: every failure surfaces, one dial
+  per request.
+- **Observability**: every resend emits exactly one frozen
+  `requestResend` event on the injected EventProvider
+  (`RequestResendEvent`: attempt number, budget class, reason, protocol,
+  whether the connection was reused, whether response headers had started,
+  method, host, path, and the error's kind/name chain). Fetch has no logger —
+  there is no console output anywhere.
+
 ### HTTP/1.1 over TLS
 
 Both ALPN outcomes on an `https:` origin are fully supported. The TLS
@@ -167,6 +240,11 @@ const r = await client.fetch("https://example.com", {
 | `ProfileId` | type re-export | Browser profile id, canonical home `@browsercore/contracts` |
 | `Clock` / `TimerHandle` | type re-export | Injected time source, canonical home `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock` over the platform globals |
+| `REQUEST_RESEND_EVENT` | const | Event bus name (`"requestResend"`) of the one event emitted per stale-connection resend |
+| `RequestResendEvent` | interface | Frozen resend event payload (attempt, budget class, reason, protocol, reuse/response-started flags, method/host/path, error kind chain) |
+| `ResendDecision` / `ResendRetryReason` / `ResendReturnReason` / `ResendBudgetClass` | type union | The pure classifier's outcome vocabulary (src/retry.ts) |
+| `ResendAttemptOutcome` / `ResendBudgetsUsed` / `ResendClassificationInput` | interface | Classifier inputs |
+| `MAX_RESENDS_ON_CONNECTION_ERRORS` / `MAX_RESENDS_REFUSED_STREAM` / `MAX_RESENDS_ON_REQUEST_TIMEOUT` | const | Per-request resend budgets: 50 / 2 / 1 (Chromium's caps) |
 
 The option types speak canonical `@browsercore/contracts` types
 (`ProxyConfig`, `ProfileId`, `Clock`, `Transport`, `CryptoProvider`);
