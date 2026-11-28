@@ -66,8 +66,8 @@ Every timer fetch arms runs on the canonical `Clock` from
 - the **pool idle-eviction timers** (`idleTimeoutMs`, default 30 000).
 
 `systemClock` (exported) delegates to the platform globals (`Date.now()`,
-`performance.now()`, `setTimeout`/`clearTimeout`), so the default behavior is
-unchanged. For deterministic testing, inject a manual-advance `Clock` via
+`performance.now()`, `setTimeout`/`clearTimeout`). For deterministic testing,
+inject a manual-advance `Clock` via
 `options.clock` (or `platform.time`): both timeout kinds then fire at exact
 virtual instants with zero real timers. See `tests/deterministic-clock.test.ts`.
 
@@ -174,8 +174,8 @@ The rule, in plain words:
   dispatch, before redirect handling sees anything.
 - **Opt-out**: `retryOnStaleConnection: false` — on the client
   (`FetchClientOptions`) or per request (`FetchOptions`, request wins when
-  present). `false` pins the old behaviour: every failure surfaces, one dial
-  per request.
+  present). `false` disables resending: every failure surfaces, one dial per
+  request.
 - **Observability**: every resend emits exactly one frozen
   `requestResend` event on the injected EventProvider
   (`RequestResendEvent`: attempt number, budget class, reason, protocol,
@@ -231,9 +231,8 @@ always terminates at the origin, never at the proxy) — is verified against
 those anchors IN ADDITION to the hostname check.
 
 - **Without `trustAnchors`, only the hostname check runs.** Absent or empty →
-  hostname-only, the historical behaviour; the default is deliberately
-  unchanged (verification on by default would break consumers behind
-  TLS-inspecting proxies or talking to private CAs).
+  hostname-only, the default (verification on by default would break consumers
+  behind TLS-inspecting proxies or talking to private CAs).
 - **With `trustAnchors`, the server's chain is built to one of the anchors
   and validated according to the @browsercore/tls certificate-validation
   rules** — see the certificate-validation notes in the README of
@@ -301,10 +300,10 @@ The option types speak canonical `@browsercore/contracts` types
 (`ProxyConfig`, `ProfileId`, `Clock`, `Transport`, `CryptoProvider`);
 `@browsercore/proxy` and `@browsercore/profiles` re-export the same canonical
 types, so imports from either name keep compiling. One deliberate exception:
-`CookieJar` still comes from `@browsercore/cookies`. contracts' `CookieJar`
-declaration (`setCookie(url, cookie)`) is not yet reconciled with the jar
-cookies implements (`setCookie(raw, url)`); cookie reconciliation is deferred
-and guarded by drift alarms in cookies 0.2.2.
+`CookieJar` comes from `@browsercore/cookies`. contracts' `CookieJar`
+declaration (`setCookie(url, cookie)`) differs from the jar cookies implements
+(`setCookie(raw, url)`), so the two are not interchangeable; the seam is pinned
+by drift alarms in the cookies test suite.
 
 ## Dependency graph
 
