@@ -326,8 +326,9 @@ export async function establishConnection(
         // Seed the connection preface with the profile's full HTTP/2
         // configuration: SETTINGS values plus the impersonation vectors
         // (SETTINGS order, GREASE, connection WINDOW_UPDATE, pseudo-header
-        // order, preface PRIORITY frames). The peer observes our advertised
-        // limits AND our fingerprint shape from the first bytes.
+        // order, preface PRIORITY frames, request HEADERS priority block).
+        // The peer observes our advertised limits AND our fingerprint shape
+        // from the first bytes.
         const h2config = profileHttp2Config(profile);
         const h2options: Http2Options = {
             transport: httpTransport,
@@ -341,6 +342,14 @@ export async function establishConnection(
             ...(h2config.connectionWindowUpdate === undefined
                 ? {}
                 : { connectionWindowUpdate: h2config.connectionWindowUpdate }),
+            // The profile-declared HEADERS priority block: set → EVERY request
+            // HEADERS frame on this connection carries it (flags 0x25, the
+            // 5-byte block before the fragment). Absent (not `undefined`)
+            // when the profile declares none — no PRIORITY flag, no block,
+            // the exact shape the http2 layer emitted without the option.
+            ...(h2config.headersPriority === undefined
+                ? {}
+                : { initialPriority: h2config.headersPriority }),
             priorityFrames: h2config.priorityFrames,
             pseudoHeaderOrder: h2config.pseudoHeaderOrder,
             events,

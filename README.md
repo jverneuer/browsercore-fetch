@@ -309,6 +309,28 @@ const client = createClient({
   connection-pool key, so there is deliberately no per-request option —
   create a second client instead.
 
+### HTTP/2 fingerprint vectors from the profile
+
+On every HTTP/2 connection, fetch seeds the connection preface and the request
+HEADERS frames from the active browser profile:
+
+- **HEADERS priority block** — a profile that declares `http2.headersPriority`
+  (the profiles package documents which profiles declare one) sends that block
+  on EVERY request HEADERS frame: HEADERS flags `0x25`
+  (END_STREAM | END_HEADERS | PRIORITY) with the 5-byte priority block before
+  the header block fragment — for the Chrome profile
+  `{ exclusive: true, streamDependency: 0, weight: 0xff }`, i.e. the on-wire
+  bytes `80 00 00 00 ff`. Profiles that do not declare a block send HEADERS
+  without the PRIORITY flag and without any block, and a client without a
+  profile does the same — fetch never invents a block the profile does not
+  declare.
+- **h2-only default headers** — a profile that declares
+  `http2.http2DefaultHeaders` (again: the profiles package is the source of
+  truth for which headers each browser declares) has those headers applied as
+  defaults on every request, alongside the HTTP/1.1 defaults. An explicit
+  header on the request wins; the profile default never overwrites or
+  duplicates it.
+
 ## Types
 
 | Export | Kind | Purpose |
