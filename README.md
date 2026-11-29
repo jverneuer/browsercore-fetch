@@ -28,9 +28,13 @@ packages sit above this one.
 An IP-literal URL (`http://127.0.0.1:8080/`, `https://[::1]:8443/`) is
 dialled like Chrome dials it:
 
-- **No DNS.** The WHATWG URL parser's hostname (bracketed IPv6 forms keep
-  their brackets) reaches the dial layer, which recognizes the literal and
-  connects directly — the injected resolver is never consulted. IPv4
+- **No DNS — in BOTH connect strategies** (`"chrome"` — the default — and
+  the opt-in `"happy-eyeballs-v3"`; the guarantee lives in
+  `@browsercore/transport`, so every strategy inherits it). The WHATWG URL
+  parser's hostname (bracketed IPv6 forms keep their brackets) reaches the
+  dial layer, which recognizes the literal and connects directly — the
+  injected resolver is never consulted, at any point in the connection's
+  lifetime (no alternate-family lookup on the slow mark either). IPv4
   dotted-quad, bare and bracketed IPv6, and the IPv4-mapped textual form all
   dial by literal; anything else resolves through `platform.network.dns` as
   before. (The URL parser itself has already normalized the exotic IPv4
@@ -40,8 +44,10 @@ dialled like Chrome dials it:
   URL sends `Host: [::1]`).
 - **Certificate identity:** the leaf's `iPAddress` SAN entries are matched
   byte-exactly for an IP-literal host in every verifying mode (the default
-  hostname check included — see `@browsercore/tls`), per family; the
-  CommonName and wildcards never match an IP.
+  hostname check included — see `@browsercore/tls`), per family — IPv4
+  against 4 octets, IPv6 against 16, and the IPv4-mapped textual form is a
+  16-octet comparison that never folds to 4; the CommonName and wildcards
+  never match an IP.
 - **TLS SNI:** the ClientHello carries no `server_name` extension for a
   literal host (RFC 6066 §3; Chrome's own behavior).
 - Redirects and proxies behave the same: a literal `Location` target dials

@@ -21,7 +21,8 @@ import { describe, expect, it, afterAll } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer as createHttpServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
+import { createServer as createHttpsServer, type Server as HttpsServer, type ServerOptions as HttpsServerOptions } from "node:https";
+import { createSecureContext, type SecureContext } from "node:tls";
 import http2 from "node:http2";
 import { lookup as dnsLookup } from "node:dns";
 import { connect as netConnect } from "node:net";
@@ -35,6 +36,10 @@ const FIXTURES = fileURLToPath(new URL("./fixtures/certs/ip-literal/", import.me
 const caDer = new Uint8Array(readFileSync(`${FIXTURES}ca.der`));
 const leafKey = readFileSync(`${FIXTURES}leaf-key.pem`);
 const leafPem = readFileSync(`${FIXTURES}leaf.pem`);
+// The anti-folding leaf: its ONLY IP SAN is the 16-octet IPv4-mapped form of
+// 127.0.0.1 — an IPv4 reference must NOT be folded into it.
+const leafMappedKey = readFileSync(`${FIXTURES}leaf-mapped-key.pem`);
+const leafMappedPem = readFileSync(`${FIXTURES}leaf-mapped.pem`);
 
 /** A DNS resolver that records every call; real names resolve via node:dns. */
 function spyDns(): DnsResolver & { calls: string[] } {
@@ -243,5 +248,81 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
         await expect(client.fetch(`http://[::1%25eth0]:${httpV6.port}/`)).rejects.toThrow(FetchError);
         expect(dns.calls).toEqual([]);
         await client.close();
+    });
+});
+
+describe("wire pins at the TLS server — SNI suppression and mapped-vs-v4 non-folding", () => {
+    it("the TLS server sees NO server_name for literal hosts and the name for a DNS host", async () => {
+        // The server-side SNI view: node invokes SNICallback only when the
+        // client actually SENT the server_name extension. Chrome sends no SNI
+        // for an IP-literal host (ssl_client_socket_impl.cc:667-676), so a
+        // regression that always sends SNI fails this row — and so does a
+        // client that keeps sending SNI for literals here.
+        const sniNames: string[] = [];
+        const secureContext = createSecureContext({ key: leafKey, cert: leafPem });
+        const options: HttpsServerOptions = {
+            // The DEFAULT context serves the SNI-less connections (literal
+            // hosts); the SNICallback serves the DNS-name ones.
+            key: leafKey,
+            cert: leafPem,
+            SNICallback: (servername: string, cb: (err: Error | null, ctx?: SecureContext) => void): void => {
+                sniNames.push(servername);
+                cb(null, secureContext);
+            },
+            ALPNProtocols: ["http/1.1"],
+        };
+        const server = createHttpsServer(options);
+        server.on("request", echoHandler);
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        try {
+            const port = (server.address() as { port: number }).port;
+            const dns = spyDns();
+            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+            // Two literal connections: the server must see NO name either time.
+            const r1 = await client.fetch(`https://127.0.0.1:${port}/`);
+            expect(r1.status).toBe(200);
+            const r2 = await client.fetch(`https://[::ffff:127.0.0.1]:${port}/`);
+            expect(r2.status).toBe(200);
+            expect(sniNames, "no server_name for literal hosts").toEqual([]);
+            // The DNS-name control: the server sees the name.
+            const r3 = await client.fetch(`https://localhost:${port}/`);
+            expect(r3.status).toBe(200);
+            expect(sniNames, "the DNS host's name IS sent as SNI").toEqual(["localhost"]);
+            await client.close();
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    it("an IPv4 reference is NEVER folded into the mapped 16-octet comparison (anti-folding)", async () => {
+        // The leaf's ONLY IP SAN is ::ffff:127.0.0.1 (16 octets). Chromium
+        // compares the 4-octet reference 127.0.0.1 byte-exactly against it
+        // (x509_certificate.cc:462-467, base::Contains over AddressLength()
+        // bytes — 4 ≠ 16) → hostname mismatch. If folding is ever introduced
+        // (mapping the v4 reference up, or the mapped SAN down), this
+        // connection would SUCCEED and the row fails.
+        const server = createHttpsServer({ key: leafMappedKey, cert: leafMappedPem, ALPNProtocols: ["http/1.1"] });
+        server.on("request", echoHandler);
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        try {
+            const port = (server.address() as { port: number }).port;
+            const dns = spyDns();
+            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+            let failure: Error | undefined;
+            try {
+                await client.fetch(`https://127.0.0.1:${port}/`);
+            } catch (err) {
+                failure = err as Error;
+            }
+            expect(failure, "the unfolded comparison must fail the identity check").toBeDefined();
+            expect(failure?.message).toMatch(/hostname "127\.0\.0\.1" does not match the leaf certificate/);
+            // The mapped REFERENCE still matches the mapped SAN (16 = 16) — the
+            // control direction keeps working.
+            const r = await client.fetch(`https://[::ffff:127.0.0.1]:${port}/`);
+            expect(r.status).toBe(200);
+            await client.close();
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
     });
 });
