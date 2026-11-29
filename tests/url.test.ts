@@ -80,6 +80,35 @@ describe("parseUrl", () => {
         expect(() => parseUrl("not-a-url-at-all")).toThrow(FetchError);
     });
 
+    it("keeps an IPv6 literal hostname bracketed — the brackets are syntax, not the address", () => {
+        const u = parseUrl("http://[::1]:8080/");
+        expect(u.host).toBe("[::1]");
+        expect(u.port).toBe(8080);
+        // Default-port form keeps the brackets too (Host: [::1]).
+        expect(parseUrl("http://[::1]/").host).toBe("[::1]");
+        expect(parseUrl("https://[2001:db8::1]:443/path").host).toBe("[2001:db8::1]");
+    });
+
+    it("normalizes the WHATWG IPv4 forms to dotted decimal before the dial", () => {
+        // The URL parser's IPv4 normalizer: integer, hex, octal-mixed, and
+        // trailing-dot forms all arrive as dotted decimal.
+        expect(parseUrl("http://2130706433:80/").host).toBe("127.0.0.1");
+        expect(parseUrl("http://0x7f.1:80/").host).toBe("127.0.0.1");
+        expect(parseUrl("http://0177.0.0.1:80/").host).toBe("127.0.0.1");
+        expect(parseUrl("http://127.0.0.1.:80/").host).toBe("127.0.0.1");
+    });
+
+    it("canonicalizes an expanded IPv6 hostname to the compressed form", () => {
+        expect(parseUrl("http://[0:0:0:0:0:0:0:1]:80/").host).toBe("[::1]");
+        // The IPv4-mapped form arrives hex-canonical; the tls layer parses it
+        // as a 16-octet comparison (never folded to 4 octets).
+        expect(parseUrl("http://[::ffff:127.0.0.1]:80/").host).toBe("[::ffff:7f00:1]");
+    });
+
+    it("rejects a zone-id IPv6 literal (WHATWG: invalid input)", () => {
+        expect(() => parseUrl("http://[::1%25eth0]:80/")).toThrow(FetchError);
+    });
+
     it("wraps a non-Error thrown by the URL parser without a cause", () => {
         // The URL constructor always throws an Error in practice, but the
         // parseUrl code path that handles a non-Error cause (lines 41-42)
