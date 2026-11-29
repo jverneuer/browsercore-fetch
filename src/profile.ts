@@ -251,10 +251,9 @@ export function profileHttp2Settings(profile: BrowserProfile): Http2SettingsMap 
  */
 
 /**
- * The `Http2StreamId` brand is compile-time only — a plain number at runtime
- * (the same cast @browsercore/http2's own frame decoder applies to bytes off
- * the wire). Profiles declare the dependency as an unbranded `number`, so the
- * mapping applies the brand here, at the single profile → wire boundary.
+ * The `Http2StreamId` brand is compile-time only — at runtime it is a plain
+ * number. Profiles declare the stream dependency as an unbranded `number`, so
+ * the mapping applies the brand here, at the single profile → wire boundary.
  */
 function asHttp2StreamId(value: number): Http2StreamId {
     return value as Http2StreamId;

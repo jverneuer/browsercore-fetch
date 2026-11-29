@@ -316,11 +316,13 @@ HEADERS frames from the active browser profile:
 
 - **HEADERS priority block** — a profile that declares `http2.headersPriority`
   (the profiles package documents which profiles declare one) sends that block
-  on EVERY request HEADERS frame: HEADERS flags `0x25`
-  (END_STREAM | END_HEADERS | PRIORITY) with the 5-byte priority block before
-  the header block fragment — for the Chrome profile
+  on EVERY request HEADERS frame: the PRIORITY flag and the 5-byte priority
+  block before the header block fragment — for the Chrome profile
   `{ exclusive: true, streamDependency: 0, weight: 0xff }`, i.e. the on-wire
-  bytes `80 00 00 00 ff`. Profiles that do not declare a block send HEADERS
+  bytes `80 00 00 00 ff`. The PRIORITY flag rides on every request HEADERS
+  alongside END_HEADERS; END_STREAM does not — a bodyless GET sends flags
+  `0x25` (END_STREAM | END_HEADERS | PRIORITY), a request with a body `0x24`.
+  Profiles that do not declare a block send HEADERS
   without the PRIORITY flag and without any block, and a client without a
   profile does the same — fetch never invents a block the profile does not
   declare.

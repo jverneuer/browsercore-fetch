@@ -360,8 +360,11 @@ export async function establishConnection(
                 ? {}
                 : { connectionWindowUpdate: h2config.connectionWindowUpdate }),
             // The profile-declared HEADERS priority block: set → EVERY request
-            // HEADERS frame on this connection carries it (flags 0x25, the
-            // 5-byte block before the fragment). Absent (not `undefined`)
+            // HEADERS frame on this connection carries the PRIORITY flag and
+            // the 5-byte block before the fragment. The PRIORITY flag and
+            // block ride on every request HEADERS alongside END_HEADERS;
+            // END_STREAM does not (a bodyless GET sends flags 0x25, a request
+            // with a body 0x24). Absent (not `undefined`)
             // when the profile declares none — no PRIORITY flag, no block,
             // the exact shape the http2 layer emitted without the option.
             ...(h2config.headersPriority === undefined
