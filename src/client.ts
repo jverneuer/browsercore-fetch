@@ -183,18 +183,29 @@ export interface FetchClientOptions {
      * "Certificate verification modes").
      *
      * Trust-anchor resolution, when a connection verifies:
-     * `tls.trustAnchors` / `tls.certificatePolicy.trustAnchors` win; the
-     * client-level `trustAnchors` option applies otherwise; and when a
-     * verifying mode is requested with NO anchor source anywhere, the
-     * anchors come from the runtime's own root store
+     * `tls.certificatePolicy.trustAnchors` > `tls.trustAnchors` > the
+     * client-level `trustAnchors` option > the runtime's own root store
      * (`platform.trust.rootStore`, resolved lazily, at most once per client)
      * — so `certificateVerification: "chrome"` works out of the box against
-     * Node's bundled Mozilla store. A verifying mode with neither an anchor
-     * option nor the platform capability raises {@link FetchConfigError}
-     * here, before any I/O. Every anchor source is validated + copied +
-     * frozen exactly like `trustAnchors` above. With no `tls` option at all
-     * nothing changes: fetch passes no anchors and tls keeps its default
-     * (hostname-only unless anchors or a mode say otherwise).
+     * Node's bundled Mozilla store. Threading anchors through both
+     * fetch-owned keys is not an error: the order above holds and the more
+     * specific surface wins; the client-level option stays unthreaded
+     * whenever the `tls` surface carries anchors of its own. An explicitly
+     * EMPTY `tls.certificatePolicy.trustAnchors` array counts as "no anchors
+     * given" and the next source applies. A verifying mode with neither an
+     * anchor option nor the platform capability raises
+     * {@link FetchConfigError} here, before any I/O; so does
+     * `certificateVerification: "none"` carrying anchors beside it (through
+     * `tls.trustAnchors` or the client-level option) — "none" skips every
+     * certificate check, and tls rejects the same combination at
+     * `connectTls` entry. A `null` `tls` or a `null` `certificatePolicy`
+     * (a JS caller) behaves exactly like an absent option. Every anchor
+     * source is validated + copied + frozen exactly like `trustAnchors`
+     * above, and the `certificatePolicy` object itself is handed on as a
+     * frozen copy. With no `tls` option at all nothing changes: fetch passes
+     * no anchors and tls keeps its default (hostname check plus
+     * signature-algorithm sweep, no certificate-path validation, unless
+     * anchors or a mode say otherwise).
      *
      * The policy is restricted to the certificate surface: a key outside it —
      * in particular a fingerprint-owning one (`profile`, cipher suites,
@@ -310,11 +321,13 @@ function isByteView(value: unknown): value is Uint8Array {
  * what later connections verify.
  */
 function resolveTrustAnchors(
-    anchors: readonly Uint8Array[] | undefined,
+    anchors: readonly Uint8Array[] | null | undefined,
     /** Option path the anchors arrived under — names the entry in every error. */
     label = "trustAnchors",
 ): readonly Uint8Array[] | undefined {
-    if (anchors === undefined || anchors.length === 0) {
+    // `null` (a JS caller) behaves exactly like absent — never a raw TypeError
+    // at the boundary.
+    if (anchors === undefined || anchors === null || anchors.length === 0) {
         return undefined;
     }
     for (const [index, entry] of anchors.entries()) {
@@ -355,27 +368,31 @@ const TLS_POLICY_KEYS: ReadonlySet<string> = new Set([
 /**
  * Normalize the anchors INSIDE `tls.certificatePolicy` (the `"custom"` mode's
  * per-policy store) to the same validated + frozen copy the top-level anchor
- * options get. An empty array behaves exactly like an absent one — the
+ * options get, and hand back a FROZEN shallow copy of the policy itself:
+ * mutating the caller's policy primitives after `createClient` must not
+ * change what later connections verify (the same copy+freeze rule every
+ * anchor source gets). A `null` policy (a JS caller) behaves exactly like an
+ * absent one. An empty array behaves exactly like an absent one — the
  * documented rule for every fetch anchor option — which rebuilds the policy
  * without the key instead of handing tls an explicit empty store.
  */
 function resolveCertificatePolicyAnchors(
-    policy: CertificatePolicy | undefined,
+    policy: CertificatePolicy | null | undefined,
 ): CertificatePolicy | undefined {
-    if (policy === undefined) {
+    if (policy === undefined || policy === null) {
         return undefined;
     }
     if (policy.trustAnchors === undefined) {
-        return policy;
+        return Object.freeze({ ...policy });
     }
     const policyAnchors = resolveTrustAnchors(policy.trustAnchors, "tls.certificatePolicy.trustAnchors");
     if (policyAnchors === undefined) {
         // Present but empty → absent, never `trustAnchors: undefined`
         // (exactOptionalPropertyTypes) and never an explicit empty store.
         const { trustAnchors: _empty, ...policyWithoutAnchors } = policy;
-        return policyWithoutAnchors;
+        return Object.freeze(policyWithoutAnchors);
     }
-    return { ...policy, trustAnchors: policyAnchors };
+    return Object.freeze({ ...policy, trustAnchors: policyAnchors });
 }
 
 /**
@@ -383,35 +400,45 @@ function resolveCertificatePolicyAnchors(
  *
  * Returns the object the dial layer spreads into the `connectTls` options:
  * the caller's policy VERBATIM (fetch adds no opinion of its own — every
- * field and value survives the trip unchanged), with two boundary services
+ * field and value survives the trip unchanged), with three boundary services
  * applied at this single choke point:
  * - key validation — a key outside the policy surface (in particular a
  *   fingerprint-owning one) raises {@link FetchConfigError} HERE, at the
  *   misconfiguration's call site, instead of vanishing silently at the dial.
  *   The runtime check catches what the type alone cannot: options arrive from
  *   callers, and any object carrying tls's wider `TlsOptions` shape is
- *   structurally assignable to {@link TlsPolicy}.
+ *   structurally assignable to {@link TlsPolicy}. A `null` policy (a JS
+ *   caller) behaves exactly like an absent option.
  * - anchor normalization — every anchor source the caller supplied through
  *   the `tls` object is validated + copied + frozen exactly like the
  *   client-level `trustAnchors` option, so mutating the caller's objects
  *   after createClient never changes what later connections verify.
+ * - contradiction catch — `certificateVerification: "none"` skips every
+ *   certificate check, so carrying anchors beside it (through
+ *   `tls.trustAnchors` or the client-level `trustAnchors` option) is a
+ *   contradiction tls rejects at `connectTls` entry; fetch raises the same
+ *   typed error HERE instead, before any I/O. (A non-empty
+ *   `certificatePolicy` beside `"none"` stays tls's own typed option error —
+ *   fetch threads it verbatim.)
  *
- * `clientAnchors` is the ALREADY-resolved client-level `trustAnchors` option:
- * `trustAnchors` and `tls.trustAnchors` map onto the SAME `connectTls` key,
- * so carrying anchors through both fetch-owned keys is ambiguous and rejected
- * here. A conflict WITHIN the tls surface (`tls.trustAnchors` together with
- * `tls.certificatePolicy.trustAnchors`) is tls's own typed option error —
- * fetch threads both verbatim and tls rejects the combination at
- * `connectTls` entry, before any I/O.
+ * `clientAnchors` is the ALREADY-resolved client-level `trustAnchors`
+ * option. It does NOT conflict with `tls.trustAnchors`: both map onto the
+ * same `connectTls` key, and the anchor-source order (highest wins) is
+ * `tls.certificatePolicy.trustAnchors` > `tls.trustAnchors` > the
+ * client-level `trustAnchors` option > `platform.trust.rootStore()` —
+ * threading anchors through both fetch-owned keys resolves to the more
+ * specific one, and `createClient` threads the client-level option only when
+ * the whole tls surface carries no anchors of its own.
  *
- * Absent `tls` → `undefined`: the dial layer then adds no key at all and the
- * `connectTls` options stay byte-identical to the pre-policy shape.
+ * Absent (or `null`) `tls` → `undefined`: the dial layer then adds no key at
+ * all and the `connectTls` options stay byte-identical to the pre-policy
+ * shape.
  */
 function resolveTlsPolicy(
-    tls: TlsPolicy | undefined,
+    tls: TlsPolicy | null | undefined,
     clientAnchors: readonly Uint8Array[] | undefined,
 ): TlsPolicy | undefined {
-    if (tls === undefined) {
+    if (tls === undefined || tls === null) {
         return undefined;
     }
     for (const key of Object.keys(tls)) {
@@ -426,11 +453,11 @@ function resolveTlsPolicy(
         }
     }
     const trustAnchors = resolveTrustAnchors(tls.trustAnchors, "tls.trustAnchors");
-    if (trustAnchors !== undefined && clientAnchors !== undefined) {
+    if (tls.certificateVerification === "none" && (trustAnchors !== undefined || clientAnchors !== undefined)) {
         throw new FetchConfigError(
-            "trust anchors passed twice — `trustAnchors` and `tls.trustAnchors` " +
-                "thread onto the same connectTls key; pass one",
-            { details: { key: "tls.trustAnchors" } },
+            'tls.certificateVerification: "none" skips every certificate check — ' +
+                "it cannot run with trust anchors (tls.trustAnchors or the client-level trustAnchors option)",
+            { details: { certificateVerification: "none" } },
         );
     }
     const certificatePolicy = resolveCertificatePolicyAnchors(tls.certificatePolicy);
@@ -594,14 +621,27 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     // anchor source anywhere — the runtime's own root store resolved through
     // the platform trust bundle. The store call is lazy (never reached
     // without a mode that needs anchors) and runs at most once per client;
+    // The `tls` policy option is validated + resolved exactly once, here:
+    // surface keys checked (fingerprint-owning keys rejected at the
+    // misconfiguration's call site), anchors validated + copied + frozen, and
+    // — only when a verifying certificate-verification mode runs with no
+    // anchor source anywhere — the runtime's own root store resolved through
+    // the platform trust bundle. The store call is lazy (never reached
+    // without a mode that needs anchors) and runs at most once per client;
     // every pooled dial afterwards reuses the same frozen copy.
     let resolvedTlsPolicy = resolveTlsPolicy(options?.tls, resolvedTrustAnchors);
+    // Anchor-source order, highest wins: tls.certificatePolicy.trustAnchors >
+    // tls.trustAnchors > the client-level trustAnchors option >
+    // platform.trust.rootStore(). The tls surface owns the top-level anchor
+    // slot whenever it carries anchors of its own; the client-level option
+    // then stays unthreaded — the more specific surface wins, fetch never
+    // composes both onto one connectTls key.
+    const tlsSurfaceOwnsAnchors =
+        resolvedTlsPolicy?.certificatePolicy?.trustAnchors !== undefined ||
+        resolvedTlsPolicy?.trustAnchors !== undefined;
     const tlsMode = resolvedTlsPolicy?.certificateVerification;
     if (tlsMode === "chrome" || tlsMode === "custom") {
-        const hasExplicitAnchors =
-            resolvedTlsPolicy?.trustAnchors !== undefined ||
-            resolvedTlsPolicy?.certificatePolicy?.trustAnchors !== undefined ||
-            resolvedTrustAnchors !== undefined;
+        const hasExplicitAnchors = tlsSurfaceOwnsAnchors || resolvedTrustAnchors !== undefined;
         if (!hasExplicitAnchors) {
             const rootStore = options?.platform?.trust?.rootStore;
             if (rootStore === undefined) {
@@ -612,7 +652,23 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                     { details: { certificateVerification: tlsMode } },
                 );
             }
-            const storeAnchors = resolveTrustAnchors(rootStore(), "platform.trust.rootStore()");
+            let storeAnchors: readonly Uint8Array[] | undefined;
+            try {
+                storeAnchors = resolveTrustAnchors(rootStore(), "platform.trust.rootStore()");
+            } catch (err) {
+                // A throwing store is a broken trust bundle — a composition
+                // problem, surfaced HERE as the typed config error naming the
+                // cause (cause kept), never as a raw per-dial error later.
+                // Exactly one store call, no I/O.
+                const cause = err instanceof Error ? err : new Error(String(err));
+                throw new FetchConfigError(
+                    `platform.trust.rootStore() threw: ${cause.message} — the runtime trust bundle is broken`,
+                    {
+                        details: { certificateVerification: tlsMode },
+                        cause,
+                    },
+                );
+            }
             if (storeAnchors === undefined) {
                 throw new FetchConfigError(
                     "platform.trust.rootStore() returned no certificates — a " +
@@ -665,7 +721,12 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     // Conditional assignment keeps `trustAnchors` ABSENT (not `undefined`)
     // under exactOptionalPropertyTypes when the option is off — the pool and
     // the TLS layer then see today's shape exactly.
-    if (resolvedTrustAnchors !== undefined) {
+    // The tls surface owns the top-level anchor slot when it carries anchors
+    // of its own (see the anchor-source order above); the client-level option
+    // applies only below the whole tls surface — explicit tls anchors beat
+    // the client-level default, and fetch never composes both onto the one
+    // connectTls key (tls rejects a double anchor store).
+    if (resolvedTrustAnchors !== undefined && !tlsSurfaceOwnsAnchors) {
         poolOptions.trustAnchors = resolvedTrustAnchors;
     }
     // Conditional assignment keeps `tls` ABSENT (not `undefined`) under

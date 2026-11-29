@@ -428,6 +428,28 @@ describe("tls policy — pass-through to connectTls", () => {
         expect(rootStore).toHaveBeenCalledTimes(1);
     });
 
+    it("mutating an anchor-less caller certificatePolicy after createClient changes nothing either", async () => {
+        // The policy object itself is copied + frozen even when it carries no
+        // anchors (mutation guard: threading it by reference would let the
+        // caller flip primitives under a live client).
+        const callerPolicy = { allowUntrustedRoot: false };
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({
+            tls: { certificateVerification: "custom", certificatePolicy: callerPolicy },
+            rootStore,
+        });
+        try {
+            callerPolicy.allowUntrustedRoot = true;
+            await client.fetch("https://origin.test/");
+            const policy = tlsCallOptions(0)["certificatePolicy"] as { readonly allowUntrustedRoot?: boolean };
+            expect(policy.allowUntrustedRoot).toBe(false);
+            expect(Object.isFrozen(policy)).toBe(true);
+            expect(rootStore).toHaveBeenCalledTimes(1);
+        } finally {
+            await client.close();
+        }
+    });
+
     it("conflicting anchors WITHIN the tls surface are threaded verbatim — fetch adds no opinion", async () => {
         // tls rejects `trustAnchors` together with
         // `certificatePolicy.trustAnchors` with its own typed option error
@@ -444,6 +466,42 @@ describe("tls policy — pass-through to connectTls", () => {
         expect(opts["trustAnchors"]).toEqual([ROOT_DER]);
         expect((opts["certificatePolicy"] as { readonly trustAnchors?: readonly Uint8Array[] }).trustAnchors)
             .toEqual([OTHER_ROOT_DER]);
+    });
+
+    it("mutating the caller's certificatePolicy after createClient changes nothing", async () => {
+        // A dedicated mutable fixture: the shared DER consts must stay intact
+        // for the byte comparisons below (the caller's own bytes get
+        // corrupted on purpose here).
+        const callerRoot = new Uint8Array([0x30, 0x06, 0x07, 0x08]);
+        const callerPolicy: {
+            allowUntrustedRoot?: boolean;
+            trustAnchors?: Uint8Array[];
+        } = { allowUntrustedRoot: false, trustAnchors: [callerRoot] };
+        const { client } = makeClient({
+            tls: { certificateVerification: "custom", certificatePolicy: callerPolicy },
+        });
+        try {
+            // Mutate every surface the caller owns after the client froze its
+            // copy: flip the primitive, corrupt the anchor bytes in place,
+            // grow the anchor array.
+            callerPolicy.allowUntrustedRoot = true;
+            const callerAnchors = callerPolicy.trustAnchors as Uint8Array[];
+            (callerAnchors[0] as Uint8Array).fill(0xff);
+            callerAnchors.push(OTHER_ROOT_DER);
+            await client.fetch("https://origin.test/");
+            const opts = tlsCallOptions(0);
+            const policy = opts["certificatePolicy"] as {
+                readonly allowUntrustedRoot?: boolean;
+                readonly trustAnchors?: readonly Uint8Array[];
+            };
+            // The dial carries the creation-time snapshot, frozen.
+            expect(policy.allowUntrustedRoot).toBe(false);
+            expect(policy.trustAnchors).toEqual([new Uint8Array([0x30, 0x06, 0x07, 0x08])]);
+            expect(policy.trustAnchors).toHaveLength(1);
+            expect(Object.isFrozen(policy)).toBe(true);
+        } finally {
+            await client.close();
+        }
     });
 });
 
@@ -538,12 +596,73 @@ describe("tls policy — createClient validation (typed FetchConfigError, before
         expect(mockConnectTls).not.toHaveBeenCalled();
     });
 
-    it("anchors carried through BOTH fetch-owned keys (trustAnchors and tls.trustAnchors) are rejected", () => {
-        // The two keys map onto the same connectTls field — carrying both is
-        // ambiguous, so the misconfiguration fails here, not at a handshake.
-        expect(() => makeClient({
+    it("client-level trustAnchors + chrome: the client anchors thread and the store is never consulted", async () => {
+        // The anchor-source order ends at the client-level option: the
+        // runtime store applies only when NO explicit source exists anywhere
+        // (mutation guard: dropping the client-level clause from the
+        // explicit-anchors gate would resolve the store and silently replace
+        // these anchors).
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({
+            trustAnchors: [ROOT_DER],
+            tls: { certificateVerification: "chrome" },
+            rootStore,
+        });
+        await fetchOnce(client);
+        const opts = tlsCallOptions(0);
+        expect(opts["certificateVerification"]).toBe("chrome");
+        expect(opts["trustAnchors"]).toEqual([ROOT_DER]);
+        expect(Object.isFrozen(opts["trustAnchors"])).toBe(true);
+        expect(rootStore).not.toHaveBeenCalled();
+    });
+
+    it("tls.trustAnchors beats the client-level trustAnchors option (explicit wins)", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({
             trustAnchors: [ROOT_DER],
             tls: { certificateVerification: "chrome", trustAnchors: [OTHER_ROOT_DER] },
+            rootStore,
+        });
+        await fetchOnce(client);
+        const opts = tlsCallOptions(0);
+        // The more specific tls surface owns the one connectTls anchor slot:
+        // the client-level option stays unthreaded, the store stays untouched.
+        expect(opts["trustAnchors"]).toEqual([OTHER_ROOT_DER]);
+        expect(rootStore).not.toHaveBeenCalled();
+    });
+
+    it("tls.certificatePolicy.trustAnchors beats the client-level trustAnchors option too", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({
+            trustAnchors: [ROOT_DER],
+            tls: { certificateVerification: "custom", certificatePolicy: { trustAnchors: [POLICY_DER] } },
+            rootStore,
+        });
+        await fetchOnce(client);
+        const opts = tlsCallOptions(0);
+        // The per-policy store owns verification: NO top-level anchor key is
+        // threaded (a double store is tls's own typed error), the
+        // client-level option stays unthreaded, the store stays untouched.
+        expect((opts["certificatePolicy"] as { trustAnchors?: readonly Uint8Array[] }).trustAnchors)
+            .toEqual([POLICY_DER]);
+        expect("trustAnchors" in opts).toBe(false);
+        expect(rootStore).not.toHaveBeenCalled();
+    });
+
+    it("certificateVerification 'none' carrying tls.trustAnchors raises FetchConfigError at createClient", () => {
+        // "none" skips every certificate check — tls rejects anchors beside
+        // it at connectTls entry; fetch catches the contradiction HERE, at
+        // the misconfiguration's call site, before any I/O.
+        expect(() => makeClient({
+            tls: { certificateVerification: "none", trustAnchors: [ROOT_DER] },
+        })).toThrow(FetchConfigError);
+        expect(mockConnectTls).not.toHaveBeenCalled();
+    });
+
+    it("certificateVerification 'none' carrying client-level trustAnchors raises FetchConfigError too", () => {
+        expect(() => makeClient({
+            trustAnchors: [ROOT_DER],
+            tls: { certificateVerification: "none" },
         })).toThrow(FetchConfigError);
         expect(mockConnectTls).not.toHaveBeenCalled();
     });
@@ -569,6 +688,80 @@ describe("tls policy — createClient validation (typed FetchConfigError, before
             expect(err).toBeInstanceOf(FetchConfigError);
             expect((err as FetchConfigError).message).toContain("tls.certificatePolicy.trustAnchors[0]");
         }
+    });
+
+    it("tls: null behaves exactly like an absent option (a JS caller is not punished)", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({ tls: null as unknown as TlsPolicy, rootStore });
+        await fetchOnce(client);
+        const opts = tlsCallOptions(0);
+        expect("certificateVerification" in opts).toBe(false);
+        expect("certificatePolicy" in opts).toBe(false);
+        expect("trustAnchors" in opts).toBe(false);
+        expect(rootStore).not.toHaveBeenCalled();
+    });
+
+    it("tls.certificatePolicy: null behaves like an absent policy (the store applies)", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({
+            tls: {
+                certificateVerification: "chrome",
+                certificatePolicy: null as unknown as Exclude<TlsPolicy["certificatePolicy"], undefined>,
+            },
+            rootStore,
+        });
+        await fetchOnce(client);
+        const opts = tlsCallOptions(0);
+        expect(opts["certificateVerification"]).toBe("chrome");
+        expect("certificatePolicy" in opts).toBe(false);
+        expect(opts["trustAnchors"]).toEqual([STORE_DER_A]);
+        expect(rootStore).toHaveBeenCalledTimes(1);
+    });
+
+    it("tls.trustAnchors: null behaves like an absent source (the store applies)", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({
+            tls: { certificateVerification: "chrome", trustAnchors: null as unknown as readonly Uint8Array[] },
+            rootStore,
+        });
+        await fetchOnce(client);
+        expect(tlsCallOptions(0)["trustAnchors"]).toEqual([STORE_DER_A]);
+        expect(rootStore).toHaveBeenCalledTimes(1);
+    });
+
+    it("a THROWING platform.trust.rootStore raises FetchConfigError naming the store, cause kept", () => {
+        const boom = new Error("trust bundle exploded");
+        const rootStore = vi.fn((): readonly Uint8Array[] => {
+            throw boom;
+        });
+        try {
+            makeClient({ tls: { certificateVerification: "chrome" }, rootStore });
+            expect.unreachable("createClient should have thrown");
+        } catch (err) {
+            expect(err).toBeInstanceOf(FetchConfigError);
+            expect((err as FetchConfigError).message).toContain("platform.trust.rootStore() threw");
+            expect((err as FetchConfigError).message).toContain("trust bundle exploded");
+            expect((err as FetchConfigError).cause).toBe(boom);
+            expect((err as FetchConfigError).details["certificateVerification"]).toBe("chrome");
+        }
+        // Exactly one store call, no I/O.
+        expect(rootStore).toHaveBeenCalledTimes(1);
+        expect(mockConnectTls).not.toHaveBeenCalled();
+    });
+
+    it("a root store throwing a NON-Error value is wrapped with the same typed error", () => {
+        const rootStore = vi.fn((): readonly Uint8Array[] => {
+            throw "not-an-error";
+        });
+        try {
+            makeClient({ tls: { certificateVerification: "custom" }, rootStore });
+            expect.unreachable("createClient should have thrown");
+        } catch (err) {
+            expect(err).toBeInstanceOf(FetchConfigError);
+            expect((err as FetchConfigError).cause).toBeInstanceOf(Error);
+            expect(((err as FetchConfigError).cause as Error).message).toBe("not-an-error");
+        }
+        expect(mockConnectTls).not.toHaveBeenCalled();
     });
 });
 

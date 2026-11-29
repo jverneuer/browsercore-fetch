@@ -236,9 +236,11 @@ non-empty, EVERY TLS connection the client makes — direct or proxied (TLS
 always terminates at the origin, never at the proxy) — is verified against
 those anchors IN ADDITION to the hostname check.
 
-- **Without `trustAnchors`, only the hostname check runs.** Absent or empty →
-  hostname-only, the default (verification on by default would break consumers
-  behind TLS-inspecting proxies or talking to private CAs).
+- **Without `trustAnchors`, no certificate-path validation runs.** Absent or
+  empty → the connection verifies the hostname and runs the
+  signature-algorithm sweep, and builds no certificate path — the default
+  (path validation on by default would break consumers behind TLS-inspecting
+  proxies or talking to private CAs).
 - **With `trustAnchors`, the server's chain is built to one of the anchors
   and validated according to the @browsercore/tls certificate-validation
   rules** — see the certificate-validation notes in the README of
@@ -300,22 +302,32 @@ const client = createClient({
   the runtime's bundled root store.
 - **Every anchor source is validated eagerly**: each entry must be a non-empty
   byte view of raw DER bytes; violations raise `FetchConfigError` at
-  `createClient`, never a per-connection error. Carrying anchors through BOTH
-  `trustAnchors` and `tls.trustAnchors` (two fetch keys, one `connectTls`
-  field) is ambiguous and raises `FetchConfigError` at `createClient` too.
+  `createClient`, never a per-connection error. An explicitly EMPTY
+  `tls.certificatePolicy.trustAnchors` array counts as "no anchors given" —
+  fetch then applies the next source in the order above (tls's own rule for a
+  raw `connectTls` call differs there: empty anchors in `"custom"` mode raise
+  its typed option error). Anchors carried through BOTH fetch-owned keys
+  (`trustAnchors` and `tls.trustAnchors` — they thread onto the same
+  `connectTls` field) are not an error either: the order above holds and the
+  more specific surface wins. A `null` `tls` or a `null`
+  `tls.certificatePolicy` (a JS caller) behaves exactly like an absent option.
 - **Where fetch stops.** Fetch adds no policy of its own. The DEFAULT is
   tls's default, and it says so plainly: with no `tls` option (and no
-  `trustAnchors`) a connection runs hostname-only — no certificate-path
+  `trustAnchors`) a connection verifies the hostname and runs the
+  signature-algorithm sweep, and builds no certificate path — no path
   validation — unless anchors or a verification mode say otherwise. The
-  default lives in tls; the flip of it is tracked in
-  jverneuer/browsercore-tls#96, and fetch threads the option without adding
-  an opinion. Conflicting combinations WITHIN the
-  tls surface (e.g. `tls.trustAnchors` together with
-  `tls.certificatePolicy.trustAnchors`) are threaded verbatim and rejected by
-  tls itself with its typed option error before any I/O.
+  default lives in tls; fetch threads the option without adding an opinion.
+  Conflicting combinations WITHIN the tls surface (e.g. `tls.trustAnchors`
+  together with `tls.certificatePolicy.trustAnchors`) are threaded verbatim
+  and rejected by tls itself with its typed option error before any I/O.
 - **Verifying modes need an anchor source**: `"chrome"`/`"custom"` with no
   explicit anchors and no `platform.trust.rootStore` capability (or an empty
   runtime store) raise `FetchConfigError` at `createClient` — before any I/O.
+- **`"none"` refuses anchors**: `certificateVerification: "none"` skips every
+  certificate check, so carrying anchors beside it — through
+  `tls.trustAnchors` or the client-level `trustAnchors` option — raises
+  `FetchConfigError` at `createClient` (tls rejects the same combination at
+  `connectTls` entry; fetch catches the misconfiguration at its call site).
 - **No fingerprint overrides.** `TlsPolicy` carries the certificate surface
   only. Every fingerprint-owning field — the browser profile and the
   ClientHello it controls (cipher suites, extension order, key shares,
