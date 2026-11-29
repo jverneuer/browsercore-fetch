@@ -621,13 +621,6 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     // anchor source anywhere — the runtime's own root store resolved through
     // the platform trust bundle. The store call is lazy (never reached
     // without a mode that needs anchors) and runs at most once per client;
-    // The `tls` policy option is validated + resolved exactly once, here:
-    // surface keys checked (fingerprint-owning keys rejected at the
-    // misconfiguration's call site), anchors validated + copied + frozen, and
-    // — only when a verifying certificate-verification mode runs with no
-    // anchor source anywhere — the runtime's own root store resolved through
-    // the platform trust bundle. The store call is lazy (never reached
-    // without a mode that needs anchors) and runs at most once per client;
     // every pooled dial afterwards reuses the same frozen copy.
     let resolvedTlsPolicy = resolveTlsPolicy(options?.tls, resolvedTrustAnchors);
     // Anchor-source order, highest wins: tls.certificatePolicy.trustAnchors >
