@@ -25,6 +25,7 @@ export type {
     FetchResponse,
     ParsedUrl,
     RedirectPolicy,
+    TlsPolicy,
 } from "./types.js";
 
 // The stale-connection resend surface: the event name + payload consumers

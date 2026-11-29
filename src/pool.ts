@@ -65,7 +65,7 @@ import {
     type PooledConnection,
 } from "./dispatch.js";
 import { poolKey, type PoolKey } from "./url.js";
-import { systemClock, type ParsedUrl, type TimerHandle } from "./types.js";
+import { systemClock, type ParsedUrl, type TimerHandle, type TlsPolicy } from "./types.js";
 
 /** Default pooled-connection idle eviction timeout in milliseconds. */
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
@@ -132,6 +132,18 @@ export interface PoolOptions {
      * naturally live exactly as long as the connections they verify.
      */
     trustAnchors?: readonly Uint8Array[];
+    /**
+     * The client-resolved certificate-verification policy
+     * (`FetchClientOptions.tls` — a {@link TlsPolicy}): the
+     * @browsercore/tls option surface that package documents as caller policy,
+     * validated + resolved ONCE at `createClient` (surface keys checked,
+     * anchors copied + frozen, runtime root store resolved when a verifying
+     * mode needs it) and threaded VERBATIM onto every https dial — DIRECT and
+     * PROXIED — the same way `trustAnchors` above is. Absent → the key is
+     * omitted from the `connectTls` options (never passed as `undefined`), so
+     * a policy-less pool keeps the options object it always handed over.
+     */
+    tls?: TlsPolicy;
     /**
      * Opt-in preface-PING connection check for HTTP/2 connections, threaded
      * verbatim to `connectHttp2` (Chromium's MaybeSendPrefacePing: before a
@@ -468,7 +480,7 @@ export function createPool(
                 // direct and proxied — so a proxied connection verifies the
                 // origin's chain exactly like a direct one (TLS ends at the
                 // origin) and pings like a direct one too.
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing);
+                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing, options.tls);
             }
         } else {
             // openProxiedTransport throws a clear error when the net adapter
@@ -492,7 +504,7 @@ export function createPool(
                 // the origin host and the handshake runs over the tunneled stream.
                 // trustAnchors + prefacePing thread here too (see the direct
                 // path above).
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing);
+                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing, options.tls);
             }
         }
         storeEstablished(key, pooled, transport);
