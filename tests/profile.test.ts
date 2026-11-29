@@ -461,6 +461,37 @@ describe("profileHttp2Config", () => {
         const config = profileHttp2Config(makeProfile());
         expect(config.priorityFrames).toEqual([]);
     });
+
+    it("derives the h2 header order from the profile's http1 order minus host/connection", () => {
+        const profile = makeProfile();
+        profile.http1.headerOrder = ["host", "connection", "user-agent", "accept", "cookie"];
+        const config = profileHttp2Config(profile);
+        // `host` is folded into `:authority` (and forbidden as a regular h2
+        // header); `connection` is an h1 hop-by-hop header. Neither may order
+        // an h2 HEADERS block.
+        expect(config.headerOrder).toEqual(["user-agent", "accept", "cookie"]);
+    });
+
+    it("keeps chrome-140's http1 order for h2 — priority is not in it (the h2-only default appends)", () => {
+        const config = profileHttp2Config(ChromeProfiles.chrome140);
+        expect(config.headerOrder).toEqual([
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "accept-encoding",
+            "accept-language",
+        ]);
+        expect(config.headerOrder).not.toContain("host");
+        expect(config.headerOrder).not.toContain("connection");
+        expect(config.headerOrder).not.toContain("priority");
+    });
 });
 
 describe("profileHttp1Config", () => {

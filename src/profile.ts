@@ -284,6 +284,17 @@ export interface ProfileHttp2Config {
     readonly connectionWindowUpdate: number | undefined;
     /** Order of pseudo-headers in request HEADERS frames. */
     readonly pseudoHeaderOrder: readonly string[];
+    /**
+     * Order of regular (non-pseudo) headers in request HEADERS frames: the
+     * profile's HTTP/1.1 serialization order minus `host` and `connection` —
+     * `host` is folded into `:authority` and forbidden as a regular header on
+     * h2 (RFC 9113 §8.3.1), and `connection` is an HTTP/1.1 hop-by-hop header
+     * with no h2 meaning. Headers the list does not name (chrome-140's h2-only
+     * `priority` default, cookies, caller-supplied extras) append after it —
+     * exactly where real Chrome serializes them (chrome-136 capture header
+     * order ends `… accept-encoding, accept-language, priority`).
+     */
+    readonly headerOrder: readonly string[];
     /** PRIORITY frames sent during the connection preface (dependency tree). */
     readonly priorityFrames: readonly PriorityFrameSpec[];
     /**
@@ -323,6 +334,12 @@ export function profileHttp2Config(profile: BrowserProfile): ProfileHttp2Config 
         grease: profile.http2.grease ?? false,
         connectionWindowUpdate: profile.http2.connectionWindowUpdate,
         pseudoHeaderOrder: profile.http2.pseudoHeaderOrder ?? DEFAULT_PSEUDO_HEADER_ORDER,
+        // Regular-header order on h2: the profile's HTTP/1.1 serialization
+        // order without the h1-only headers (see
+        // {@link ProfileHttp2Config.headerOrder}).
+        headerOrder: profile.http1.headerOrder.filter(
+            (name) => name !== "host" && name !== "connection",
+        ),
         priorityFrames: [],
         headersPriority:
             declared === undefined

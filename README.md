@@ -324,6 +324,12 @@ HEADERS frames from the active browser profile:
   without the PRIORITY flag and without any block, and a client without a
   profile does the same — fetch never invents a block the profile does not
   declare.
+- **Request header order** — the profile's `http1.headerOrder` (minus `host`
+  and `connection`, which have no place on an h2 request) orders the regular
+  headers of every request HEADERS frame; headers the list does not name
+  (chrome-140's h2-only `priority`, cookies, caller-supplied extras) append
+  after it — real Chrome's h2 request ends `… accept-encoding, accept-language,
+  priority` (chrome-136 capture).
 - **h2-only default headers** — a profile that declares
   `http2.http2DefaultHeaders` (again: the profiles package is the source of
   truth for which headers each browser declares) has those headers applied as

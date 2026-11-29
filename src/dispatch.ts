@@ -343,9 +343,9 @@ export async function establishConnection(
         // Seed the connection preface with the profile's full HTTP/2
         // configuration: SETTINGS values plus the impersonation vectors
         // (SETTINGS order, GREASE, connection WINDOW_UPDATE, pseudo-header
-        // order, preface PRIORITY frames, request HEADERS priority block).
-        // The peer observes our advertised limits AND our fingerprint shape
-        // from the first bytes.
+        // order, regular-header order, preface PRIORITY frames, request
+        // HEADERS priority block). The peer observes our advertised limits
+        // AND our fingerprint shape from the first bytes.
         const h2config = profileHttp2Config(profile);
         const h2options: Http2Options = {
             transport: httpTransport,
@@ -369,6 +369,13 @@ export async function establishConnection(
                 : { initialPriority: h2config.headersPriority }),
             priorityFrames: h2config.priorityFrames,
             pseudoHeaderOrder: h2config.pseudoHeaderOrder,
+            // Regular-header order for request HEADERS frames: the profile's
+            // HTTP/1.1 serialization order minus the h1-only headers (see
+            // ProfileHttp2Config.headerOrder). Headers not named by it — the
+            // h2-only `priority` default, cookies, caller extras — append
+            // after, which is real Chrome's shape
+            // (`… accept-encoding, accept-language, priority`).
+            headerOrder: h2config.headerOrder,
             events,
             crypto,
             // Opt-in preface PING: absent (not `undefined`) when the option is
