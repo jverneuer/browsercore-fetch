@@ -181,8 +181,11 @@ adapts. The protocol state machines stay I/O-free so they're unit-testable.
   ├─ @browsercore/tls  @browsercore/transport
   │     └─ @browsercore/crypto
   └─ @browsercore/cookies  @browsercore/profiles  @browsercore/compression  @browsercore/contracts
-        └─ node:net / node:crypto / node:zlib
 ```
+
+No package in this graph imports a Node builtin — the closure is
+runtime-agnostic; Node builtins enter only through the composition root's
+Platform adapters.
 
 A package may only import from packages *below* it in this graph.
 

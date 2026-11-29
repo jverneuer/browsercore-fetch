@@ -32,11 +32,11 @@ that `browsersmith` (the composition root) assembles and passes down:
 
 ```ts
 import { fetch } from "@browsercore/fetch";
-import { browsersmith } from "browsersmith";
+import { createPlatform } from "browsersmith";
 
 // browsersmith builds the Platform; fetch consumes it. No global singletons,
 // no fallback providers: fetch throws if a required capability is missing.
-const platform = browsersmith.createPlatform();
+const platform = createPlatform();
 const response = await fetch("https://example.com", { profile: "chrome-140" }, platform);
 ```
 
@@ -313,11 +313,13 @@ by drift alarms in the cookies test suite.
   ├─ @browsercore/tls  @browsercore/transport
   │     └─ @browsercore/crypto
   └─ @browsercore/cookies  @browsercore/profiles  @browsercore/compression  @browsercore/contracts
-        └─ node:net / node:crypto / node:zlib
 ```
 
 The dependency edges only point down: no package listed under
-`@browsercore/fetch` imports it back.
+`@browsercore/fetch` imports it back. None of them imports a Node builtin
+either — the entire closure is runtime-agnostic (`node:net`, `node:crypto`,
+`node:dns`, `node:events` implementations are injected through the Platform;
+only the composition root imports them).
 
 ## Contributing
 
