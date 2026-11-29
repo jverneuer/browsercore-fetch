@@ -309,6 +309,37 @@ const client = createClient({
   connection-pool key, so there is deliberately no per-request option —
   create a second client instead.
 
+### HTTP/2 fingerprint vectors from the profile
+
+On every HTTP/2 connection, fetch seeds the connection preface and the request
+HEADERS frames from the active browser profile:
+
+- **HEADERS priority block** — a profile that declares `http2.headersPriority`
+  (the profiles package documents which profiles declare one) sends that block
+  on EVERY request HEADERS frame: the PRIORITY flag and the 5-byte priority
+  block before the header block fragment — for the Chrome profile
+  `{ exclusive: true, streamDependency: 0, weight: 0xff }`, i.e. the on-wire
+  bytes `80 00 00 00 ff`. The PRIORITY flag rides on every request HEADERS
+  alongside END_HEADERS; END_STREAM does not — a bodyless GET sends flags
+  `0x25` (END_STREAM | END_HEADERS | PRIORITY), a request with a body `0x24`.
+  Profiles that do not declare a block send HEADERS
+  without the PRIORITY flag and without any block, and a client without a
+  profile does the same — fetch never invents a block the profile does not
+  declare.
+- **Request header order** — the profile's `http1.headerOrder` (minus `host`
+  and `connection`, which have no place on an h2 request) orders the regular
+  headers of every request HEADERS frame; headers the list does not name
+  (chrome-140's h2-only `priority`, cookies, caller-supplied extras) append
+  after it — real Chrome's h2 request ends `… accept-encoding, accept-language,
+  priority` (chrome-136 capture).
+- **h2-only default headers** — a profile that declares
+  `http2.http2DefaultHeaders` (again: the profiles package is the source of
+  truth for which headers each browser declares) has those headers applied as
+  defaults on every HTTP/2 request. They are h2-only — real browsers do not
+  send them over HTTP/1.1, and neither does fetch: they are applied in the h2
+  dispatcher, never on an HTTP/1.1 wire. An explicit header on the request
+  wins; the profile default never overwrites or duplicates it.
+
 ## Types
 
 | Export | Kind | Purpose |

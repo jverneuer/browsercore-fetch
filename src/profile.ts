@@ -19,7 +19,13 @@ import {
     type ProtocolVersion,
     type SignatureScheme,
 } from "@browsercore/tls";
-import { Http2Settings, type Http2SettingsMap, type PriorityFrameSpec } from "@browsercore/http2";
+import {
+    Http2Settings,
+    type Http2SettingsMap,
+    type Http2StreamId,
+    type PriorityFields,
+    type PriorityFrameSpec,
+} from "@browsercore/http2";
 import type { HeaderCasing } from "@browsercore/http1";
 import type { BrowserProfile } from "@browsercore/profiles";
 import { SUPPORTED_ENCODINGS } from "@browsercore/compression";
@@ -245,11 +251,20 @@ export function profileHttp2Settings(profile: BrowserProfile): Http2SettingsMap 
  */
 
 /**
+ * The `Http2StreamId` brand is compile-time only — at runtime it is a plain
+ * number. Profiles declare the stream dependency as an unbranded `number`, so
+ * the mapping applies the brand here, at the single profile → wire boundary.
+ */
+function asHttp2StreamId(value: number): Http2StreamId {
+    return value as Http2StreamId;
+}
+
+/**
  * Full HTTP/2 connection configuration translated from a browser profile:
  * the SETTINGS values PLUS the impersonation vectors (SETTINGS serialization
  * order, GREASE, connection WINDOW_UPDATE, pseudo-header order, preface
- * PRIORITY frames). Each impersonation field defaults to an RFC/safe value
- * when the profile omits it.
+ * PRIORITY frames, request HEADERS priority block). Each impersonation field
+ * defaults to an RFC/safe value when the profile omits it.
  */
 export interface ProfileHttp2Config {
     /** Resolved SETTINGS id → value map (seeded into the connection preface). */
@@ -268,15 +283,40 @@ export interface ProfileHttp2Config {
     readonly connectionWindowUpdate: number | undefined;
     /** Order of pseudo-headers in request HEADERS frames. */
     readonly pseudoHeaderOrder: readonly string[];
+    /**
+     * Order of regular (non-pseudo) headers in request HEADERS frames: the
+     * profile's HTTP/1.1 serialization order minus `host` and `connection` —
+     * `host` is folded into `:authority` and forbidden as a regular header on
+     * h2 (RFC 9113 §8.3.1), and `connection` is an HTTP/1.1 hop-by-hop header
+     * with no h2 meaning. Headers the list does not name (chrome-140's h2-only
+     * `priority` default, cookies, caller-supplied extras) append after it —
+     * exactly where real Chrome serializes them (chrome-136 capture header
+     * order ends `… accept-encoding, accept-language, priority`).
+     */
+    readonly headerOrder: readonly string[];
     /** PRIORITY frames sent during the connection preface (dependency tree). */
     readonly priorityFrames: readonly PriorityFrameSpec[];
+    /**
+     * Priority block carried on EVERY request HEADERS frame (HEADERS flags
+     * 0x20, the 5-byte block preceding the header block fragment — RFC 7540
+     * §6.2), verbatim from the profile's `http2.headersPriority`. `undefined`
+     * → NO priority block: profiles that do not declare one send HEADERS
+     * without the PRIORITY flag, exactly the shape the http2 layer emitted
+     * before the option existed.
+     */
+    readonly headersPriority: PriorityFields | undefined;
 }
 
 /**
  * Translate a browser profile into the full {@link ProfileHttp2Config} the
  * HTTP/2 wire layer consumes. The SETTINGS map comes from
  * {@link profileHttp2Settings}; every impersonation vector is read defensively
- * from the profile (absent → undefined → RFC/browser default).
+ * from the profile (absent → undefined → RFC/browser default). The
+ * `headersPriority` block is copied verbatim when the profile declares one
+ * (Chrome-style profiles: `{ exclusive: true, streamDependency: 0,
+ * weight: 0xff }` — HEADERS flags 0x25, block `80 00 00 00 ff` on the wire)
+ * and stays `undefined` otherwise, so the mapping never invents a block a
+ * capture does not back.
  */
 export function profileHttp2Config(profile: BrowserProfile): ProfileHttp2Config {
     // Impersonation fields are now declared on Http2Profile directly. Each
@@ -284,14 +324,30 @@ export function profileHttp2Config(profile: BrowserProfile): ProfileHttp2Config 
     // the one field where "absent" must stay undefined (no frame): coercing
     // it to 0 made the http2 layer emit a zero-increment connection
     // WINDOW_UPDATE, which peers treat as a PROTOCOL_ERROR connection error
-    // (RFC 9113 §6.9) — the #79 GOAWAY.
+    // (RFC 9113 §6.9) — the #79 GOAWAY. headersPriority is the other
+    // field where "absent" must stay undefined (no priority block).
+    const declared = profile.http2.headersPriority;
     return {
         settings: profileHttp2Settings(profile),
         settingsOrder: profile.http2.settingsOrder ?? DEFAULT_SETTINGS_ORDER,
         grease: profile.http2.grease ?? false,
         connectionWindowUpdate: profile.http2.connectionWindowUpdate,
         pseudoHeaderOrder: profile.http2.pseudoHeaderOrder ?? DEFAULT_PSEUDO_HEADER_ORDER,
+        // Regular-header order on h2: the profile's HTTP/1.1 serialization
+        // order without the h1-only headers (see
+        // {@link ProfileHttp2Config.headerOrder}).
+        headerOrder: profile.http1.headerOrder.filter(
+            (name) => name !== "host" && name !== "connection",
+        ),
         priorityFrames: [],
+        headersPriority:
+            declared === undefined
+                ? undefined
+                : {
+                      exclusive: declared.exclusive,
+                      streamDependency: asHttp2StreamId(declared.streamDependency),
+                      weight: declared.weight,
+                  },
     };
 }
 
@@ -346,38 +402,24 @@ export function applyHttp1Profile(headers: Map<string, string>, profile: Browser
 }
 
 /**
- * The optional `http2DefaultHeaders` contract field being added to
- * `BrowserProfile` in @browsercore/profiles 0.2.4 (e.g. chrome:
- * `{"priority":"u=0, i"}`, firefox: `te`/`priority`). Declared locally here via
- * structural typing so fetch compiles against both the published 0.2.x line
- * (field absent → every reader below is a no-op) and >= 0.2.4 (field present →
- * merged as defaults). No runtime dependency on unpublished code; delete this
- * interface once profiles ^0.2.4 is the minimum and ships the field itself.
- */
-export interface BrowserProfileH2Defaults {
-    /** Default regular headers the browser sends on every HTTP/2 request. */
-    readonly http2DefaultHeaders?: Readonly<Record<string, string>>;
-}
-
-/**
- * Read {@link BrowserProfileH2Defaults.http2DefaultHeaders} defensively.
- * Profiles < 0.2.4 do not carry the field; the assertion is sound because the
- * added member is optional, so every existing profile object already satisfies
- * the widened type.
+ * Read the profile's h2-only default headers —
+ * `Http2Profile.http2DefaultHeaders` (e.g. chrome-140: `{"priority":"u=0, i"}`,
+ * firefox-135: additionally `{"te":"trailers"}`). The field lives on the
+ * profile's `http2` object; a profile that does not declare it yields `{}`.
  */
 export function profileHttp2DefaultHeaders(
     profile: BrowserProfile,
 ): Readonly<Record<string, string>> {
-    const withH2Defaults = profile as BrowserProfile & BrowserProfileH2Defaults;
-    return withH2Defaults.http2DefaultHeaders ?? {};
+    return profile.http2.http2DefaultHeaders ?? {};
 }
 
 /**
  * Apply the profile's h2 default headers as request-header defaults (explicit
- * headers win). Applied in the shared header-assembly path, so both wire
- * protocols see them — headers are assembled BEFORE the pooled connection (and
- * thus the ALPN result) exists, and browsers send `priority` on both h1 and h2
- * anyway. No-op when the installed profiles version lacks the field.
+ * headers win). Applied in the HTTP/2 dispatcher ONLY — these are headers real
+ * browsers add to every HTTP/2 request but not to HTTP/1.1 (chrome-140 sends
+ * `priority: u=0, i` on h2 alone; its `http1.headerOrder` has no `priority`),
+ * and the shared header assembly runs before the ALPN result is known. No-op
+ * when the profile declares no h2 default headers.
  */
 export function applyHttp2DefaultHeaders(headers: Map<string, string>, profile: BrowserProfile): void {
     for (const [name, value] of Object.entries(profileHttp2DefaultHeaders(profile))) {

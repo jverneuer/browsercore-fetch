@@ -23,9 +23,8 @@ vi.mock("../src/pool.js", () => ({
 }));
 
 // ---------------------------------------------------------------------------
-// Profiles mock: getProfile can be overridden per-test so the optional
-// `http2DefaultHeaders` contract field (profiles 0.2.4) can be simulated on
-// top of the installed 0.2.x data. Unset → the real registry answers.
+// Profiles mock: getProfile can be overridden per-test so profile variants can
+// be simulated on top of the installed data. Unset → the real registry answers.
 // ---------------------------------------------------------------------------
 
 const mockGetProfile = vi.fn();
@@ -45,8 +44,6 @@ import { createCookieJar } from "@browsercore/cookies";
 import { createTestPlatform } from "./helpers/test-platform.js";
 // eslint-disable-next-line import/first
 import { ChromeProfiles, type BrowserProfile, type ProfileId } from "@browsercore/profiles";
-// eslint-disable-next-line import/first
-import type { BrowserProfileH2Defaults } from "../src/profile.js";
 // eslint-disable-next-line import/first
 import { DecodedHeadersImpl, type Http2Request } from "@browsercore/http2";
 
@@ -195,18 +192,18 @@ describe("client — http2 dispatch path", () => {
 
 describe("client — http2 request fidelity (host removal, accept-encoding, priority)", () => {
     /**
-     * A chrome-140 profile carrying the 0.2.4 contract fields: the browser-true
-     * accept-encoding WITH zstd, and http2DefaultHeaders with Chrome's priority
-     * header. Simulates the data profiles 0.2.4 will ship.
+     * A chrome-140 profile variant: the browser-true accept-encoding WITH zstd
+     * (the real profile declares it; the platform provider here cannot decode
+     * zstd, so the filtered wire value differs). `http2DefaultHeaders` itself
+     * comes from the real chrome-140 data (`priority: u=0, i`).
      */
-    function chrome140WithH2Defaults(): BrowserProfile & BrowserProfileH2Defaults {
+    function chrome140WithZstdAcceptEncoding(): BrowserProfile {
         return {
             ...ChromeProfiles.chrome140,
             http1: {
                 ...ChromeProfiles.chrome140.http1,
                 acceptEncoding: "gzip, deflate, br, zstd",
             },
-            http2DefaultHeaders: { priority: "u=0, i" },
         };
     }
 
@@ -244,7 +241,7 @@ describe("client — http2 request fidelity (host removal, accept-encoding, prio
         fakePool.drain.mockReset().mockResolvedValue(undefined);
         mockGetProfile.mockReset();
         mockGetProfile.mockImplementation((id: ProfileId) =>
-            id === ChromeProfiles.chrome140.id ? chrome140WithH2Defaults() : undefined,
+            id === ChromeProfiles.chrome140.id ? chrome140WithZstdAcceptEncoding() : undefined,
         );
 
         const client = createClient({ platform, profile: ChromeProfiles.chrome140.id });
@@ -259,7 +256,8 @@ describe("client — http2 request fidelity (host removal, accept-encoding, prio
             // D4: browser-true accept-encoding filtered to what the platform
             // compression provider can decode (zstd dropped).
             expect(wire?.get("accept-encoding")).toBe("gzip, deflate, br");
-            // D4: http2DefaultHeaders merged as defaults.
+            // D4: http2.http2DefaultHeaders merged as defaults — the real
+            // chrome-140 data declares Chrome's priority header.
             expect(wire?.get("priority")).toBe("u=0, i");
         } finally {
             await client.close();
@@ -275,7 +273,7 @@ describe("client — http2 request fidelity (host removal, accept-encoding, prio
         fakePool.drain.mockReset().mockResolvedValue(undefined);
         mockGetProfile.mockReset();
         mockGetProfile.mockImplementation((id: ProfileId) =>
-            id === ChromeProfiles.chrome140.id ? chrome140WithH2Defaults() : undefined,
+            id === ChromeProfiles.chrome140.id ? ChromeProfiles.chrome140 : undefined,
         );
 
         const client = createClient({ platform, profile: ChromeProfiles.chrome140.id });
@@ -285,6 +283,8 @@ describe("client — http2 request fidelity (host removal, accept-encoding, prio
             });
             const wire = requests[0]?.headers;
             expect(wire?.get("accept-encoding")).toBe("identity");
+            // The profile declares priority: u=0, i; the caller's value wins —
+            // one entry, never both.
             expect(wire?.get("priority")).toBe("u=9");
         } finally {
             await client.close();

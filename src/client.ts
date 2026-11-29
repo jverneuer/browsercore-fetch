@@ -47,7 +47,6 @@ import {
 import {
     applyAcceptEncodingDefault,
     applyHttp1Profile,
-    applyHttp2DefaultHeaders,
     profileHttp1Config,
 } from "./profile.js";
 import { METHODS_PRESERVED_ON_303, isRedirectStatus, resolveRedirectPolicy } from "./redirect.js";
@@ -357,10 +356,13 @@ function defaultProfile(): BrowserProfile {
 /**
  * Build the request header map from options + profile defaults.
  *
- * Defaults are applied for BOTH wire protocols — this assembly runs before the
- * pooled connection exists, so the negotiated protocol (ALPN result) is not yet
- * known. Protocol-specific corrections (e.g. stripping `host` over h2) happen
- * later in the per-protocol dispatchers.
+ * This assembly runs before the pooled connection exists, so the negotiated
+ * protocol (ALPN result) is not yet known: only defaults that are correct on
+ * BOTH wire protocols are applied here (the HTTP/1.1 profile defaults and
+ * `accept-encoding`). The h2-only default headers (`priority: u=0, i` on
+ * chrome-140 — headers real browsers never send over HTTP/1.1) are applied
+ * later, in {@link dispatchHttp2}, exactly like the protocol-specific
+ * corrections (e.g. stripping `host` over h2).
  */
 function buildHeaders(
     url: ParsedUrl,
@@ -371,7 +373,6 @@ function buildHeaders(
     const headers = new Map<string, string>();
     if (profile) {
         applyHttp1Profile(headers, profile);
-        applyHttp2DefaultHeaders(headers, profile);
         applyAcceptEncodingDefault(headers, profile, compression);
     }
     if (opts?.headers) {
@@ -720,6 +721,12 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                                         headers,
                                         opts?.body,
                                         resolvedCompression,
+                                        // The profile whose h2-only default
+                                        // headers THIS dispatch applies —
+                                        // they never reach the h1 wire
+                                        // (dispatch.ts doc). Undefined for a
+                                        // profile-less client.
+                                        profile,
                                         // The response-started marker for the
                                         // resend predicate (dispatch.ts doc).
                                         () => {

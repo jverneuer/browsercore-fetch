@@ -38,6 +38,7 @@ import { InternalEventEmitter } from "./internal-emitter.js";
 import { proxyDialPlatform } from "./proxy.js";
 import {
     ALPN_PROTOCOLS,
+    applyHttp2DefaultHeaders,
     profileHttp2Config,
     profileToTlsConfig,
 } from "./profile.js";
@@ -207,6 +208,13 @@ export async function dispatchHttp2(
     headers: Map<string, string>,
     body: Uint8Array | string | undefined,
     compression: CompressionProvider | undefined,
+    /**
+     * The active browser profile, threaded from the dispatch loop. Its h2-only
+     * default headers are applied HERE — see {@link applyHttp2DefaultHeaders}
+     * for why they cannot be applied in the shared header assembly. Undefined
+     * (profile-less client) → nothing is applied.
+     */
+    profile?: BrowserProfile,
     onResponseHeaders?: OnResponseHeaders,
 ): Promise<FetchResponse> {
     const wireHeaders = new Map(headers);
@@ -233,6 +241,15 @@ export async function dispatchHttp2(
     // a caller-supplied `host` — the spec forbids the header on this protocol,
     // not just our auto-generated copy of it.
     wireHeaders.delete("host");
+    // The profile's h2-only default headers (`priority: u=0, i` on chrome-140,
+    // `te: trailers` on firefox-135) are applied HERE, next to the host
+    // correction — real browsers send them on every HTTP/2 request but never
+    // on HTTP/1.1, and this dispatcher is the only h2-only stop on the path
+    // (the shared header assembly runs before ALPN and feeds both protocols).
+    // Explicit headers win; the default never overwrites or duplicates one.
+    if (profile !== undefined) {
+        applyHttp2DefaultHeaders(wireHeaders, profile);
+    }
     // The conditional spread keeps `onResponseHeaders` absent (not undefined)
     // when no hook was supplied — required under exactOptionalPropertyTypes.
     const response = await conn.request({
@@ -326,8 +343,9 @@ export async function establishConnection(
         // Seed the connection preface with the profile's full HTTP/2
         // configuration: SETTINGS values plus the impersonation vectors
         // (SETTINGS order, GREASE, connection WINDOW_UPDATE, pseudo-header
-        // order, preface PRIORITY frames). The peer observes our advertised
-        // limits AND our fingerprint shape from the first bytes.
+        // order, regular-header order, preface PRIORITY frames, request
+        // HEADERS priority block). The peer observes our advertised limits
+        // AND our fingerprint shape from the first bytes.
         const h2config = profileHttp2Config(profile);
         const h2options: Http2Options = {
             transport: httpTransport,
@@ -341,8 +359,26 @@ export async function establishConnection(
             ...(h2config.connectionWindowUpdate === undefined
                 ? {}
                 : { connectionWindowUpdate: h2config.connectionWindowUpdate }),
+            // The profile-declared HEADERS priority block: set → EVERY request
+            // HEADERS frame on this connection carries the PRIORITY flag and
+            // the 5-byte block before the fragment. The PRIORITY flag and
+            // block ride on every request HEADERS alongside END_HEADERS;
+            // END_STREAM does not (a bodyless GET sends flags 0x25, a request
+            // with a body 0x24). Absent (not `undefined`)
+            // when the profile declares none — no PRIORITY flag, no block,
+            // the exact shape the http2 layer emitted without the option.
+            ...(h2config.headersPriority === undefined
+                ? {}
+                : { initialPriority: h2config.headersPriority }),
             priorityFrames: h2config.priorityFrames,
             pseudoHeaderOrder: h2config.pseudoHeaderOrder,
+            // Regular-header order for request HEADERS frames: the profile's
+            // HTTP/1.1 serialization order minus the h1-only headers (see
+            // ProfileHttp2Config.headerOrder). Headers not named by it — the
+            // h2-only `priority` default, cookies, caller extras — append
+            // after, which is real Chrome's shape
+            // (`… accept-encoding, accept-language, priority`).
+            headerOrder: h2config.headerOrder,
             events,
             crypto,
             // Opt-in preface PING: absent (not `undefined`) when the option is

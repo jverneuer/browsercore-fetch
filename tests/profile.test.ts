@@ -295,15 +295,17 @@ describe("applyHttp1Profile", () => {
 });
 
 describe("profileHttp2DefaultHeaders / applyHttp2DefaultHeaders", () => {
-    it("returns {} when the installed profiles version lacks http2DefaultHeaders (<0.2.4)", () => {
-        // Profiles 0.2.x ships no such field — the read must be a safe no-op.
+    it("returns {} when the profile declares no http2DefaultHeaders", () => {
         expect(profileHttp2DefaultHeaders(makeProfile())).toEqual({});
     });
 
-    it("reads the field when a 0.2.4+ profile carries it (structural contract)", () => {
+    it("reads the field from the profile's http2 object", () => {
         const profile = {
             ...makeProfile(),
-            http2DefaultHeaders: { priority: "u=0, i" },
+            http2: {
+                ...makeProfile().http2,
+                http2DefaultHeaders: { priority: "u=0, i" },
+            },
         } as unknown as BrowserProfile;
         expect(profileHttp2DefaultHeaders(profile)).toEqual({ priority: "u=0, i" });
     });
@@ -317,7 +319,10 @@ describe("profileHttp2DefaultHeaders / applyHttp2DefaultHeaders", () => {
     it("applies the profile's h2 default headers that are not already set", () => {
         const profile = {
             ...makeProfile(),
-            http2DefaultHeaders: { priority: "u=0, i", te: "trailers" },
+            http2: {
+                ...makeProfile().http2,
+                http2DefaultHeaders: { priority: "u=0, i", te: "trailers" },
+            },
         } as unknown as BrowserProfile;
         const headers = new Map<string, string>();
         applyHttp2DefaultHeaders(headers, profile);
@@ -328,7 +333,10 @@ describe("profileHttp2DefaultHeaders / applyHttp2DefaultHeaders", () => {
     it("does not overwrite an explicitly-set header", () => {
         const profile = {
             ...makeProfile(),
-            http2DefaultHeaders: { priority: "u=0, i" },
+            http2: {
+                ...makeProfile().http2,
+                http2DefaultHeaders: { priority: "u=0, i" },
+            },
         } as unknown as BrowserProfile;
         const headers = new Map<string, string>([["priority", "u=4, i"]]);
         applyHttp2DefaultHeaders(headers, profile);
@@ -452,6 +460,37 @@ describe("profileHttp2Config", () => {
         // config always yields [] until a future profiles version declares it.
         const config = profileHttp2Config(makeProfile());
         expect(config.priorityFrames).toEqual([]);
+    });
+
+    it("derives the h2 header order from the profile's http1 order minus host/connection", () => {
+        const profile = makeProfile();
+        profile.http1.headerOrder = ["host", "connection", "user-agent", "accept", "cookie"];
+        const config = profileHttp2Config(profile);
+        // `host` is folded into `:authority` (and forbidden as a regular h2
+        // header); `connection` is an h1 hop-by-hop header. Neither may order
+        // an h2 HEADERS block.
+        expect(config.headerOrder).toEqual(["user-agent", "accept", "cookie"]);
+    });
+
+    it("keeps chrome-140's http1 order for h2 — priority is not in it (the h2-only default appends)", () => {
+        const config = profileHttp2Config(ChromeProfiles.chrome140);
+        expect(config.headerOrder).toEqual([
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "accept-encoding",
+            "accept-language",
+        ]);
+        expect(config.headerOrder).not.toContain("host");
+        expect(config.headerOrder).not.toContain("connection");
+        expect(config.headerOrder).not.toContain("priority");
     });
 });
 
