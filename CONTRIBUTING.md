@@ -28,7 +28,7 @@ Use the issue templates (**bug report / feature or idea / question**) — fields
 - **Branch:** `type/slug` with lowercase hyphens, e.g. `fix/cookie-domain-match`
 - **Commits:** Conventional Commits (`fix: …`, `feat: …`, `docs: …`) — these feed the release notes
 - **Tests:** add or adjust tests for behavior changes; CI enforces this repo's coverage gate
-- **Version:** docs-only PRs need **no** version bump; code changes bump the patch version in `package.json` (the full guide explains why)
+- **Version:** docs-, tests- and CI-only PRs need **no** version bump; changes to published code bump the patch version in `package.json` (the full guide explains why)
 
 Pull requests run CI automatically (typecheck, lint, tests + coverage, build). Issues and PRs are open to everyone — no CLA, no signing.
 
