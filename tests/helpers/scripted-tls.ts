@@ -41,6 +41,8 @@ export class ScriptedTls extends EventEmitter implements TlsConnection {
     public readonly writes: Uint8Array[] = [];
     /** Number of read() calls — the probe for pump-count and eagerness assertions. */
     public readCallCount = 0;
+    /** Number of close() calls — the probe for who closed the TLS connection. */
+    public closeCalls = 0;
     private readonly pendingReads: PendingTlsRead[] = [];
 
     public write(data: Uint8Array): Promise<void> {
@@ -56,6 +58,7 @@ export class ScriptedTls extends EventEmitter implements TlsConnection {
     }
 
     public close(): Promise<void> {
+        this.closeCalls++;
         return Promise.resolve();
     }
 

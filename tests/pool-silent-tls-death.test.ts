@@ -45,23 +45,33 @@ const stubCrypto = {} as unknown as CryptoProvider;
 /** Scripted TLS connections handed out by the mocked handshake, per dial. */
 const dials: ScriptedTls[] = [];
 
+/** Probes for the RAW TCP dials below the scripted TLS connections, per dial. */
+const rawDials: Array<{ closeCalls: number }> = [];
+
 const target: ParsedUrl = parseUrl("https://pool-death.test/");
 
 function setUpHandshake(): void {
-    mockConnect.mockImplementation(() => Promise.resolve({
-        id: "raw-dial",
-        state: { state: "open" },
-        on: () => {},
-        once: () => {},
-        off: () => {},
-        removeListener: () => {},
-        emit: () => false,
-        listenerCount: () => 0,
-        removeAllListeners: () => {},
-        write: () => Promise.resolve(),
-        read: () => new Promise<Uint8Array>(() => {}),
-        close: () => Promise.resolve(),
-    }));
+    mockConnect.mockImplementation(() => {
+        const raw: { closeCalls: number } = { closeCalls: 0 };
+        rawDials.push(raw);
+        return Promise.resolve({
+            id: "raw-dial",
+            state: { state: "open" },
+            on: () => {},
+            once: () => {},
+            off: () => {},
+            removeListener: () => {},
+            emit: () => false,
+            listenerCount: () => 0,
+            removeAllListeners: () => {},
+            write: () => Promise.resolve(),
+            read: () => new Promise<Uint8Array>(() => {}),
+            close: () => {
+                raw.closeCalls += 1;
+                return Promise.resolve();
+            },
+        });
+    });
     // Each handshake yields a FRESH scripted TLS connection so a test can
     // address the dead and the fresh dial separately. No alpnProtocol — the
     // dispatch defaults to the HTTP/1.1 branch, which is the branch under
@@ -125,6 +135,7 @@ beforeEach(() => {
     mockConnect.mockReset();
     mockConnectTls.mockReset();
     dials.length = 0;
+    rawDials.length = 0;
     setUpHandshake();
 });
 
@@ -136,7 +147,7 @@ describe("pool — silent TLS death while idle", () => {
             const firstConn = asHttp1(first);
             expect(dials).toHaveLength(1);
             expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
-            pool.release(target);
+            pool.release(target, undefined, first);
 
             // The TLS stream dies SILENTLY while the entry sits idle: the
             // pump's read rejects and NOTHING is emitted by the TLS
@@ -164,7 +175,7 @@ describe("pool — silent TLS death while idle", () => {
             const first = await pool.getConnection(target, undefined);
             const firstConn = asHttp1(first);
             expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
-            pool.release(target);
+            pool.release(target, undefined, first);
 
             dials[0]!.rejectRead(new Error("tls stream died silently"));
             await tick();
@@ -186,7 +197,7 @@ describe("pool — silent TLS death while idle", () => {
             const first = await pool.getConnection(target, undefined);
             const firstConn = asHttp1(first);
             expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
-            pool.release(target);
+            pool.release(target, undefined, first);
 
             // Death WITHOUT any event: the TLS state flips to closed
             // silently and the pump's outstanding read is left untouched —
@@ -207,6 +218,42 @@ describe("pool — silent TLS death while idle", () => {
             expect(await roundTrip(secondConn, dials[1]!, "two")).toBe(200);
             expect(dials[0]!.writes).toHaveLength(1);
             expect(dials[1]!.writes).toHaveLength(1);
+        } finally {
+            await pool.drain();
+        }
+    });
+
+    it("teardown force-closes the RAW dial, never the TLS adapter above it", async () => {
+        // Teardown must close the connection's own raw transport (the abrupt
+        // unblock), NOT the effective TLS adapter: adapter.close() runs a
+        // graceful tls.close() (a close_notify exchange) instead of the
+        // abrupt socket kill, and on this harness it would never reach the
+        // raw dial at all. The raw dial's close counter + the TLS
+        // connection's close counter distinguish the two paths exactly.
+        const pool = buildPool();
+        try {
+            const first = await pool.getConnection(target, undefined);
+            const firstConn = asHttp1(first);
+            expect(await roundTrip(firstConn, dials[0]!, "one")).toBe(200);
+            expect(rawDials[0]?.closeCalls).toBe(0);
+            expect(dials[0]!.closeCalls).toBe(0);
+
+            pool.teardown(target, undefined, first);
+            await tick();
+
+            // The RAW dial's close() ran exactly once — the force close.
+            expect(rawDials[0]?.closeCalls).toBe(1);
+            // The TLS connection was never gracefully closed by the teardown
+            // (no adapter close, no close_notify path).
+            expect(dials[0]!.closeCalls).toBe(0);
+            // The completed request is still the only thing ever written.
+            expect(dials[0]!.writes).toHaveLength(1);
+
+            // The entry was evicted with the connection: the next take dials
+            // fresh instead of being handed the force-closed connection.
+            const second = await pool.getConnection(target, undefined);
+            expect(dials).toHaveLength(2);
+            expect(asHttp1(second)).not.toBe(firstConn);
         } finally {
             await pool.drain();
         }

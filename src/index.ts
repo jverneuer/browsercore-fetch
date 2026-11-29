@@ -54,7 +54,10 @@ export type {
 // configure `proxy`/`profile`/`clock` without depending on the sibling
 // implementation packages. @browsercore/proxy and @browsercore/profiles
 // re-export these same canonical types, so existing imports keep compiling.
+// `PrefacePingOptions` is canonical in @browsercore/http2 — the option shapes
+// an h2 connection accepts are that package's contract.
 export type { Clock, ProfileId, ProxyConfig, ProxyScheme, TimerHandle } from "@browsercore/contracts";
+export type { PrefacePingOptions } from "@browsercore/http2";
 export { systemClock } from "./types.js";
 
 export { assertNever } from "./utils.js";

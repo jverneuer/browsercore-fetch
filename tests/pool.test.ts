@@ -119,7 +119,7 @@ describe("pool — acquire + reuse", () => {
         const { pool, calls } = makePool({});
         try {
             const a = await pool.getConnection(url("http://example.com/a"), undefined);
-            pool.release(url("http://example.com/a"));
+            pool.release(url("http://example.com/a"), undefined, a);
             const b = await pool.getConnection(url("http://example.com/b"), undefined);
             // Same origin -> same underlying connection, factory called once.
             expect(a).toBe(b);
@@ -132,8 +132,8 @@ describe("pool — acquire + reuse", () => {
     it("establishes separate connections for distinct origins", async () => {
         const { pool, calls } = makePool({});
         try {
-            await pool.getConnection(url("http://a.example/"), undefined);
-            pool.release(url("http://a.example/"));
+            const a = await pool.getConnection(url("http://a.example/"), undefined);
+            pool.release(url("http://a.example/"), undefined, a);
             await pool.getConnection(url("http://b.example/"), undefined);
             expect(calls).toEqual([
                 { host: "a.example", port: 80 },
@@ -147,8 +147,8 @@ describe("pool — acquire + reuse", () => {
     it("distinguishes origins by port", async () => {
         const { pool, calls } = makePool({});
         try {
-            await pool.getConnection(url("http://example.com:80/"), undefined);
-            pool.release(url("http://example.com:80/"));
+            const a = await pool.getConnection(url("http://example.com:80/"), undefined);
+            pool.release(url("http://example.com:80/"), undefined, a);
             await pool.getConnection(url("http://example.com:81/"), undefined);
             expect(calls).toHaveLength(2);
         } finally {
@@ -161,8 +161,8 @@ describe("pool — teardown", () => {
     it("force-closes the transport and evicts the entry", async () => {
         const { pool, transports } = makePool({});
         try {
-            await pool.getConnection(url("http://example.com/"), undefined);
-            pool.teardown(url("http://example.com/"));
+            const conn = await pool.getConnection(url("http://example.com/"), undefined);
+            pool.teardown(url("http://example.com/"), undefined, conn);
             // The underlying transport was force-closed.
             expect(transports[0]?.closed).toBe(true);
             // A subsequent acquire establishes a fresh connection.
@@ -173,19 +173,22 @@ describe("pool — teardown", () => {
         }
     });
 
-    it("teardown on an unknown key is a no-op (does not throw)", () => {
+    it("teardown on an unknown key is a no-op (does not throw)", async () => {
         const { pool } = makePool({});
-        expect(() => pool.teardown(url("http://never-acquired.example/"))).not.toThrow();
+        // Identity-based teardown needs a borrowed connection; passing one
+        // whose key maps nothing (a foreign key) must not throw.
+        const conn = await pool.getConnection(url("http://acquired.example/"), undefined);
+        expect(() => pool.teardown(url("http://never-acquired.example/"), undefined, conn)).not.toThrow();
     });
 });
 
 describe("pool — drain", () => {
     it("closes every pooled connection and clears timers", async () => {
         const { pool, transports } = makePool({});
-        await pool.getConnection(url("http://a.example/"), undefined);
-        pool.release(url("http://a.example/"));
-        await pool.getConnection(url("http://b.example/"), undefined);
-        pool.release(url("http://b.example/"));
+        const a = await pool.getConnection(url("http://a.example/"), undefined);
+        pool.release(url("http://a.example/"), undefined, a);
+        const b = await pool.getConnection(url("http://b.example/"), undefined);
+        pool.release(url("http://b.example/"), undefined, b);
         await pool.drain();
         // Both underlying transports were closed.
         expect(transports.every((t) => t.closed)).toBe(true);
@@ -201,8 +204,8 @@ describe("pool — idle eviction", () => {
     it("evicts a connection that sits idle past idleTimeoutMs", async () => {
         const { pool, calls } = makePool({ idleTimeoutMs: 40 });
         try {
-            await pool.getConnection(url("http://example.com/"), undefined);
-            pool.release(url("http://example.com/"));
+            const conn = await pool.getConnection(url("http://example.com/"), undefined);
+            pool.release(url("http://example.com/"), undefined, conn);
             expect(calls).toHaveLength(1);
             // Wait long enough for the idle timer to fire + evict.
             await new Promise((r) => setTimeout(r, 90));
@@ -232,8 +235,8 @@ describe("pool — idle eviction", () => {
     it("disables idle eviction when idleTimeoutMs is 0", async () => {
         const { pool, calls } = makePool({ idleTimeoutMs: 0 });
         try {
-            await pool.getConnection(url("http://example.com/"), undefined);
-            pool.release(url("http://example.com/"));
+            const conn = await pool.getConnection(url("http://example.com/"), undefined);
+            pool.release(url("http://example.com/"), undefined, conn);
             await new Promise((r) => setTimeout(r, 60));
             // No eviction -> same connection reused.
             await pool.getConnection(url("http://example.com/"), undefined);

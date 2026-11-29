@@ -31,7 +31,7 @@ import {
     type HttpRequest,
     type InformationalResponseHook,
 } from "@browsercore/http1";
-import { connectHttp2, type Http2Connection, type Http2Options, type OnResponseHeaders } from "@browsercore/http2";
+import { connectHttp2, type Http2Connection, type Http2Options, type OnResponseHeaders, type PrefacePingOptions } from "@browsercore/http2";
 import type { BrowserProfile } from "@browsercore/profiles";
 import { FetchError, wrapProxyError } from "./errors.js";
 import { InternalEventEmitter } from "./internal-emitter.js";
@@ -79,6 +79,16 @@ function asHttpMethod(method: string): HttpMethod {
  * stream must never be handed out, matching browsers' socket-liveness check)
  * and watches its `close` event to evict entries that die while idle.
  *
+ * `rawTransport` is the transport BELOW the effective one — the TCP dial, the
+ * proxy-tunneled stream, or the test-seam factory transport this connection
+ * was established over (the same object as `transport` on the plain paths).
+ * The pool force-closes THIS transport when a request tears its connection
+ * down: it is that connection's own socket, so the close unblocks exactly the
+ * request(s) holding it and cannot reach a different connection that a
+ * concurrent establish pooled under the same key afterwards. Liveness at
+ * handout checks both surfaces (a dead dial below a live-looking adapter, or
+ * the reverse, must never be handed out).
+ *
  * `reused` is the stale-connection-resend signal (Chromium's
  * `stream_->IsConnectionReused()`, net/http/http_network_transaction.cc):
  * false for a connection dialed for the current take, true once the pool
@@ -96,6 +106,7 @@ export type PooledConnection =
           readonly id: Http1ConnectionId;
           readonly conn: Http1Connection;
           readonly transport: Transport;
+          readonly rawTransport: Transport;
           reused: boolean;
       }
     | {
@@ -103,6 +114,7 @@ export type PooledConnection =
           readonly id: string;
           readonly conn: Http2Connection;
           readonly transport: Transport;
+          readonly rawTransport: Transport;
           reused: boolean;
       };
 
@@ -272,6 +284,14 @@ export async function establishConnection(
      * exact options object it received before this option existed.
      */
     trustAnchors?: readonly Uint8Array[],
+    /**
+     * Opt-in preface-PING connection check (@browsercore/http2 ≥ 0.2.16,
+     * Chromium's MaybeSendPrefacePing) threaded verbatim onto every h2
+     * connection this dial establishes. Absent → the key is OMITTED from the
+     * Http2Options (never passed as `undefined`), which leaves the check OFF
+     * — the wire behaviour http2 shipped before the option existed.
+     */
+    prefacePing?: PrefacePingOptions,
 ): Promise<PooledConnection> {
     const tlsConfig = profileToTlsConfig(profile, serverName);
     const tls = await connectTls({
@@ -325,12 +345,16 @@ export async function establishConnection(
             pseudoHeaderOrder: h2config.pseudoHeaderOrder,
             events,
             crypto,
+            // Opt-in preface PING: absent (not `undefined`) when the option is
+            // off, so the http2 layer sees exactly the options object it
+            // always did and the check stays OFF by default.
+            ...(prefacePing === undefined ? {} : { prefacePing }),
         };
         const conn = await connectHttp2(h2options);
         // Settings are seeded into the connection preface via initialSettings
         // above; they cannot be mutated post-connect (see profile.ts).
         // reused starts false — a freshly dialed connection, by definition.
-        return { protocol: "http2", id: conn.id, conn, transport: httpTransport, reused: false };
+        return { protocol: "http2", id: conn.id, conn, transport: httpTransport, rawTransport: transport, reused: false };
     }
     // Default to HTTP/1.1 when ALPN is missing or selects http/1.1.
     // Thread the compression provider as the decompression backend: the
@@ -345,7 +369,7 @@ export async function establishConnection(
     // its state tracks the TLS stream, which can die without any TCP-level
     // close on the raw dial below.
     // reused starts false — a freshly dialed connection, by definition.
-    return { protocol: "http1", id: conn.id, conn, transport: httpTransport, reused: false };
+    return { protocol: "http1", id: conn.id, conn, transport: httpTransport, rawTransport: transport, reused: false };
 }
 
 /**
@@ -372,7 +396,7 @@ export async function establishHttp1OverTransport(
     // Plain-http/seam effective transport IS this transport (no TLS layer in
     // between — see PooledConnection doc).
     // reused starts false — a freshly dialed connection, by definition.
-    return { protocol: "http1", id: conn.id, conn, transport, reused: false };
+    return { protocol: "http1", id: conn.id, conn, transport, rawTransport: transport, reused: false };
 }
 
 /**

@@ -108,6 +108,12 @@ that would otherwise take an already-dead connection redials transparently
 within the same request. Client-initiated closes (`client.close()`) and idle
 eviction are unaffected.
 
+Timeout and abort handling acts on the connection the failing request actually
+used, never on the pool key: a request that force-closes its connection cannot
+touch a different connection that a concurrent request established for the
+same origin in the meantime (such a connection is handed to its caller without
+being pooled and is closed when the caller returns it).
+
 ### Resending on a stale connection
 
 A request that fails on a REUSED keep-alive connection before ANY response
@@ -263,6 +269,46 @@ const client = createClient({
 });
 ```
 
+### HTTP/2 preface PING connection check (opt-in)
+
+`FetchClientOptions.prefacePing` enables the HTTP/2 preface-PING connection
+check on every HTTP/2 connection the client establishes — the same check
+Chromium runs (`MaybeSendPrefacePing`, net/spdy/spdy_session.cc): before the
+connection writes a request's HEADERS frame or a non-empty DATA frame, if no
+frame has been READ for `idleMs` it first writes a PING (stream 0, opaque data
+= a per-connection counter) and continues immediately — the ACK is not waited
+for. If nothing is then read for `hungMs`, the connection is torn down and
+every in-flight request rejects with `Http2PingTimeoutError` (Chromium's
+`ERR_HTTP2_PING_FAILED`). Any inbound frame (SETTINGS, PING ACK, DATA,
+WINDOW_UPDATE, …) counts as read activity; writes never count.
+
+Without the check, a connection the server has silently closed is only
+discovered when a request fails on it; with the check, that is discovered at
+reuse time — the frame sequence a real browser sends before reusing an idle
+connection.
+
+```ts
+const client = createClient({
+    platform,
+    // Both thresholds at once, or just one (the other keeps its default):
+    prefacePing: { idleMs: 10_000, hungMs: 10_000 },
+});
+```
+
+- **Default is OFF**: absent or `undefined` → no PING is ever written, the
+  wire behavior is unchanged. `{}` enables the check with both thresholds at
+  10 000 ms (Chromium's
+  `kDefaultConnectionAtRiskOfLossSeconds` / `kHungIntervalSeconds`).
+- **HTTP/2 only**: HTTP/1.1 has no equivalent frame; the option is ignored on
+  h1 connections.
+- **Errors**: invalid values (negative or non-finite `idleMs`/`hungMs`) fail
+  the connection with `InvalidOptionError` before any HTTP/2 byte is written
+  (the TLS handshake below the h2 layer has already run at that point); the
+  hung-check failure surfaces as `Http2PingTimeoutError`.
+- **Client-level only**: a per-request override would need its own
+  connection-pool key, so there is deliberately no per-request option —
+  create a second client instead.
+
 ## Types
 
 | Export | Kind | Purpose |
@@ -270,7 +316,8 @@ const client = createClient({
 | `fetch()` | function | Top-level convenience, creates a default client |
 | `createClient()` | function | Build a reusable client with defaults |
 | `FetchClient` | interface | Reusable client (fetch + close) |
-| `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, Platform) |
+| `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, prefacePing, Platform) |
+| `PrefacePingOptions` | type re-export | `prefacePing` option shape (`idleMs` / `hungMs`), canonical home `@browsercore/http2` |
 | `FetchOptions` | interface | Per-request options (method, headers, body, profile, signal, …) |
 | `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone(), getHeaderValues(), getSetCookie()) |
 | `FetchRequestId` | branded type | `string & { __brand: "FetchRequestId" }` — opaque id for logging / correlation (client id, `FetchError.requestId`) |
