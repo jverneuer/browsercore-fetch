@@ -8,11 +8,18 @@
  * The chrome-140 profile declares `priority: u=0, i` — the decoded request
  * headers carry it. edge-120 declares no h2 default headers and sends none. A
  * caller-supplied `priority` wins, with a single value on the wire.
+ *
+ * These headers are H2-ONLY: real browsers never send them over HTTP/1.1. The
+ * second describe pins the other half of the contract — an HTTP/1.1 request
+ * through the same profiles carries NO `priority` (chrome-140) and no
+ * `priority`/`te` (firefox-135) — over the transportFactory h1 harness.
  */
 import { describe, expect, it, vi } from "vitest";
+import type { ProfileId } from "@browsercore/contracts";
 import { createClient } from "../src/client.js";
 import { createTestPlatform } from "./helpers/test-platform.js";
 import { FakeHttp2Server, FakeTlsConnection, H2FakeTransport, type H2FakeResponse } from "./h2-server.js";
+import { makeHttp1Harness, okResponse, type FakeRequest } from "./helpers/fake-http1-server.js";
 
 const pairs: Array<{ client: H2FakeTransport; server: H2FakeTransport }> = [];
 const capturedRequests: Array<ReadonlyMap<string, string>> = [];
@@ -95,6 +102,55 @@ describe("http2.http2DefaultHeaders — wire behavior through fetch", () => {
             expect(headers?.get("priority")).toBe("u=1");
         } finally {
             await client.close();
+        }
+    });
+});
+
+describe("h2-only default headers never reach the HTTP/1.1 wire", () => {
+    /** Harness whose handler records every parsed HTTP/1.1 request. */
+    function installH1Backend(profileId: string): {
+        readonly client: ReturnType<typeof createClient>;
+        readonly requests: FakeRequest[];
+    } {
+        const requests: FakeRequest[] = [];
+        const harness = makeHttp1Harness(
+            (req) => {
+                requests.push(req);
+                return okResponse();
+            },
+            { profile: profileId as ProfileId },
+        );
+        return { client: harness.client, requests };
+    }
+
+    it("chrome-140 over HTTP/1.1: no priority header — the profile default stays h2-only", async () => {
+        const backend = installH1Backend("chrome-140");
+        try {
+            const resp = await backend.client.fetch("http://example.com/h1-defaults");
+            expect(resp.status).toBe(200);
+            const req = backend.requests[0];
+            // Positive control: the request really ran through the chrome-140
+            // profile (its HTTP/1.1 defaults and host are on the wire).
+            expect(req?.headers.get("user-agent")).toContain("Chrome/140.0.0.0");
+            expect(req?.headers.has("host")).toBe(true);
+            // The h2-only default NEVER reaches the h1 wire.
+            expect(req?.headers.has("priority")).toBe(false);
+        } finally {
+            await backend.client.close();
+        }
+    });
+
+    it("firefox-135 over HTTP/1.1: no priority and no te — both profile defaults stay h2-only", async () => {
+        const backend = installH1Backend("firefox-135");
+        try {
+            const resp = await backend.client.fetch("http://example.com/h1-defaults");
+            expect(resp.status).toBe(200);
+            const req = backend.requests[0];
+            expect(req?.headers.get("user-agent")).toContain("Firefox/135.0");
+            expect(req?.headers.has("priority")).toBe(false);
+            expect(req?.headers.has("te")).toBe(false);
+        } finally {
+            await backend.client.close();
         }
     });
 });

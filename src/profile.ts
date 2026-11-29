@@ -399,10 +399,11 @@ export function profileHttp2DefaultHeaders(
 
 /**
  * Apply the profile's h2 default headers as request-header defaults (explicit
- * headers win). Applied in the shared header-assembly path, so both wire
- * protocols see them — headers are assembled BEFORE the pooled connection (and
- * thus the ALPN result) exists, and browsers send `priority` on both h1 and h2
- * anyway. No-op when the profile declares no h2 default headers.
+ * headers win). Applied in the HTTP/2 dispatcher ONLY — these are headers real
+ * browsers add to every HTTP/2 request but not to HTTP/1.1 (chrome-140 sends
+ * `priority: u=0, i` on h2 alone; its `http1.headerOrder` has no `priority`),
+ * and the shared header assembly runs before the ALPN result is known. No-op
+ * when the profile declares no h2 default headers.
  */
 export function applyHttp2DefaultHeaders(headers: Map<string, string>, profile: BrowserProfile): void {
     for (const [name, value] of Object.entries(profileHttp2DefaultHeaders(profile))) {

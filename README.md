@@ -327,9 +327,10 @@ HEADERS frames from the active browser profile:
 - **h2-only default headers** — a profile that declares
   `http2.http2DefaultHeaders` (again: the profiles package is the source of
   truth for which headers each browser declares) has those headers applied as
-  defaults on every request, alongside the HTTP/1.1 defaults. An explicit
-  header on the request wins; the profile default never overwrites or
-  duplicates it.
+  defaults on every HTTP/2 request. They are h2-only — real browsers do not
+  send them over HTTP/1.1, and neither does fetch: they are applied in the h2
+  dispatcher, never on an HTTP/1.1 wire. An explicit header on the request
+  wins; the profile default never overwrites or duplicates it.
 
 ## Types
 

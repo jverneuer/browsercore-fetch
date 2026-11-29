@@ -38,6 +38,7 @@ import { InternalEventEmitter } from "./internal-emitter.js";
 import { proxyDialPlatform } from "./proxy.js";
 import {
     ALPN_PROTOCOLS,
+    applyHttp2DefaultHeaders,
     profileHttp2Config,
     profileToTlsConfig,
 } from "./profile.js";
@@ -207,6 +208,13 @@ export async function dispatchHttp2(
     headers: Map<string, string>,
     body: Uint8Array | string | undefined,
     compression: CompressionProvider | undefined,
+    /**
+     * The active browser profile, threaded from the dispatch loop. Its h2-only
+     * default headers are applied HERE — see {@link applyHttp2DefaultHeaders}
+     * for why they cannot be applied in the shared header assembly. Undefined
+     * (profile-less client) → nothing is applied.
+     */
+    profile?: BrowserProfile,
     onResponseHeaders?: OnResponseHeaders,
 ): Promise<FetchResponse> {
     const wireHeaders = new Map(headers);
@@ -233,6 +241,15 @@ export async function dispatchHttp2(
     // a caller-supplied `host` — the spec forbids the header on this protocol,
     // not just our auto-generated copy of it.
     wireHeaders.delete("host");
+    // The profile's h2-only default headers (`priority: u=0, i` on chrome-140,
+    // `te: trailers` on firefox-135) are applied HERE, next to the host
+    // correction — real browsers send them on every HTTP/2 request but never
+    // on HTTP/1.1, and this dispatcher is the only h2-only stop on the path
+    // (the shared header assembly runs before ALPN and feeds both protocols).
+    // Explicit headers win; the default never overwrites or duplicates one.
+    if (profile !== undefined) {
+        applyHttp2DefaultHeaders(wireHeaders, profile);
+    }
     // The conditional spread keeps `onResponseHeaders` absent (not undefined)
     // when no hook was supplied — required under exactOptionalPropertyTypes.
     const response = await conn.request({
