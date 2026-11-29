@@ -346,30 +346,15 @@ export function applyHttp1Profile(headers: Map<string, string>, profile: Browser
 }
 
 /**
- * The optional `http2DefaultHeaders` contract field being added to
- * `BrowserProfile` in @browsercore/profiles 0.2.4 (e.g. chrome:
- * `{"priority":"u=0, i"}`, firefox: `te`/`priority`). Declared locally here via
- * structural typing so fetch compiles against both the published 0.2.x line
- * (field absent → every reader below is a no-op) and >= 0.2.4 (field present →
- * merged as defaults). No runtime dependency on unpublished code; delete this
- * interface once profiles ^0.2.4 is the minimum and ships the field itself.
- */
-export interface BrowserProfileH2Defaults {
-    /** Default regular headers the browser sends on every HTTP/2 request. */
-    readonly http2DefaultHeaders?: Readonly<Record<string, string>>;
-}
-
-/**
- * Read {@link BrowserProfileH2Defaults.http2DefaultHeaders} defensively.
- * Profiles < 0.2.4 do not carry the field; the assertion is sound because the
- * added member is optional, so every existing profile object already satisfies
- * the widened type.
+ * Read the profile's h2-only default headers —
+ * `Http2Profile.http2DefaultHeaders` (e.g. chrome-140: `{"priority":"u=0, i"}`,
+ * firefox-135: additionally `{"te":"trailers"}`). The field lives on the
+ * profile's `http2` object; a profile that does not declare it yields `{}`.
  */
 export function profileHttp2DefaultHeaders(
     profile: BrowserProfile,
 ): Readonly<Record<string, string>> {
-    const withH2Defaults = profile as BrowserProfile & BrowserProfileH2Defaults;
-    return withH2Defaults.http2DefaultHeaders ?? {};
+    return profile.http2.http2DefaultHeaders ?? {};
 }
 
 /**
@@ -377,7 +362,7 @@ export function profileHttp2DefaultHeaders(
  * headers win). Applied in the shared header-assembly path, so both wire
  * protocols see them — headers are assembled BEFORE the pooled connection (and
  * thus the ALPN result) exists, and browsers send `priority` on both h1 and h2
- * anyway. No-op when the installed profiles version lacks the field.
+ * anyway. No-op when the profile declares no h2 default headers.
  */
 export function applyHttp2DefaultHeaders(headers: Map<string, string>, profile: BrowserProfile): void {
     for (const [name, value] of Object.entries(profileHttp2DefaultHeaders(profile))) {
