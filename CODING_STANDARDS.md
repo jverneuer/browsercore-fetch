@@ -12,7 +12,7 @@ the intended behavior lives in the types — never in tribal knowledge or hidden
 
 ## 1. Strict compiler — never relax it
 
-Every `tsconfig.json` inherits `tsconfig.base.json`, which carries:
+This repo's `tsconfig.json` sets the strict flags directly:
 
 ```json
 {
@@ -177,11 +177,15 @@ adapts. The protocol state machines stay I/O-free so they're unit-testable.
 
 ```
 @browsercore/fetch
-  └─ @browsercore/http2  @browsercore/http1  @browsercore/cookies  @browsercore/profiles
-        └─ @browsercore/tls
-              └─ @browsercore/crypto  @browsercore/transport
-                    └─ node:net / node:crypto
+  ├─ @browsercore/http2  @browsercore/http1  @browsercore/proxy
+  ├─ @browsercore/tls  @browsercore/transport
+  │     └─ @browsercore/crypto
+  └─ @browsercore/cookies  @browsercore/profiles  @browsercore/compression  @browsercore/contracts
 ```
+
+No package in this graph imports a Node builtin — the closure is
+runtime-agnostic; Node builtins enter only through the composition root's
+Platform adapters.
 
 A package may only import from packages *below* it in this graph.
 

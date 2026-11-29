@@ -18,8 +18,10 @@ Most users want **[browsersmith](https://www.npmjs.com/package/browsersmith)** i
 ## Responsibility
 
 URL parsing, connection reuse, profile loading, redirect policy, cookie
-integration, and automatic protocol selection (h2 vs h1.1 via ALPN). Top of the
-dependency stack: every other `@browsercore/*` package sits below this one.
+integration, and automatic protocol selection (h2 vs h1.1 via ALPN). Near the
+top of the dependency stack: only the composition roots (`browsersmith`,
+`@browsercore/crawlee`) and the `@browsercore/testing`/`http3`/`devtools`
+packages sit above this one.
 
 ## Runtime dependencies via Platform
 
@@ -30,11 +32,11 @@ that `browsersmith` (the composition root) assembles and passes down:
 
 ```ts
 import { fetch } from "@browsercore/fetch";
-import { browsersmith } from "browsersmith";
+import { createPlatform } from "browsersmith";
 
 // browsersmith builds the Platform; fetch consumes it. No global singletons,
 // no fallback providers: fetch throws if a required capability is missing.
-const platform = browsersmith.createPlatform();
+const platform = createPlatform();
 const response = await fetch("https://example.com", { profile: "chrome-140" }, platform);
 ```
 
@@ -64,8 +66,8 @@ Every timer fetch arms runs on the canonical `Clock` from
 - the **pool idle-eviction timers** (`idleTimeoutMs`, default 30 000).
 
 `systemClock` (exported) delegates to the platform globals (`Date.now()`,
-`performance.now()`, `setTimeout`/`clearTimeout`), so the default behavior is
-unchanged. For deterministic testing, inject a manual-advance `Clock` via
+`performance.now()`, `setTimeout`/`clearTimeout`). For deterministic testing,
+inject a manual-advance `Clock` via
 `options.clock` (or `platform.time`): both timeout kinds then fire at exact
 virtual instants with zero real timers. See `tests/deterministic-clock.test.ts`.
 
@@ -171,13 +173,15 @@ The rule, in plain words:
   408").
 - **Timeout is per attempt**: `timeoutMs` applies to each attempt; a resent
   request gets a fresh full window. The abort signal is honoured between
-  attempts — an aborted request is never resent.
+  attempts — an aborted request is never resent. An aborted request rejects
+  with a `FetchError` carrying `kind: "AbortError"` (the class itself is
+  internal; match on `kind`).
 - **Redirects are unaffected**: the resend happens inside the per-hop
   dispatch, before redirect handling sees anything.
 - **Opt-out**: `retryOnStaleConnection: false` — on the client
   (`FetchClientOptions`) or per request (`FetchOptions`, request wins when
-  present). `false` pins the old behaviour: every failure surfaces, one dial
-  per request.
+  present). `false` disables resending: every failure surfaces, one dial per
+  request.
 - **Observability**: every resend emits exactly one frozen
   `requestResend` event on the injected EventProvider
   (`RequestResendEvent`: attempt number, budget class, reason, protocol,
@@ -233,9 +237,8 @@ always terminates at the origin, never at the proxy) — is verified against
 those anchors IN ADDITION to the hostname check.
 
 - **Without `trustAnchors`, only the hostname check runs.** Absent or empty →
-  hostname-only, the historical behaviour; the default is deliberately
-  unchanged (verification on by default would break consumers behind
-  TLS-inspecting proxies or talking to private CAs).
+  hostname-only, the default (verification on by default would break consumers
+  behind TLS-inspecting proxies or talking to private CAs).
 - **With `trustAnchors`, the server's chain is built to one of the anchors
   and validated according to the @browsercore/tls certificate-validation
   rules** — see the certificate-validation notes in the README of
@@ -316,7 +319,9 @@ const client = createClient({
 | `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, prefacePing, Platform) |
 | `PrefacePingOptions` | type re-export | `prefacePing` option shape (`idleMs` / `hungMs`), canonical home `@browsercore/http2` |
 | `FetchOptions` | interface | Per-request options (method, headers, body, profile, signal, …) |
-| `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone()) |
+| `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone(), getHeaderValues(), getSetCookie()) |
+| `FetchRequestId` | branded type | `string & { __brand: "FetchRequestId" }` — opaque id for logging / correlation (client id, `FetchError.requestId`) |
+| `ParsedUrl` | interface | Parsed + validated URL the client dispatches against (scheme/host/port/path/query/fragment) |
 | `FetchMethod` | type union | `GET \| POST \| PUT \| PATCH \| DELETE \| HEAD \| OPTIONS` |
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
 | `FetchError` | class | Base typed error (kind/details/cause) |
@@ -325,37 +330,43 @@ const client = createClient({
 | `RedirectError` | class | Redirect loop / limit exceeded |
 | `ProtocolError` | class | ALPN negotiation failure |
 | `FetchProxyError` | class | Proxy tunnel failure (wrapped proxy `kind` on `proxyKind`) |
-| `AbortError` | class | Request aborted via AbortSignal |
 | `ProxyConfig` / `ProxyScheme` | type re-export | Proxy endpoint shape, canonical home `@browsercore/contracts` |
 | `ProfileId` | type re-export | Browser profile id, canonical home `@browsercore/contracts` |
 | `Clock` / `TimerHandle` | type re-export | Injected time source, canonical home `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock` over the platform globals |
 | `REQUEST_RESEND_EVENT` | const | Event bus name (`"requestResend"`) of the one event emitted per stale-connection resend |
+| `RequestResendEventName` | type | `typeof REQUEST_RESEND_EVENT` — the event name for typed subscribe surfaces |
 | `RequestResendEvent` | interface | Frozen resend event payload (attempt, budget class, reason, protocol, reuse/response-started flags, method/host/path, error kind chain) |
 | `ResendDecision` / `ResendRetryReason` / `ResendReturnReason` / `ResendBudgetClass` | type union | The pure classifier's outcome vocabulary (src/retry.ts) |
 | `ResendAttemptOutcome` / `ResendBudgetsUsed` / `ResendClassificationInput` | interface | Classifier inputs |
+| `WireProtocol` | type union | `"http1" \| "http2"` — the wire protocol of a pooled connection / resend event |
 | `MAX_RESENDS_ON_CONNECTION_ERRORS` / `MAX_RESENDS_REFUSED_STREAM` / `MAX_RESENDS_ON_REQUEST_TIMEOUT` | const | Per-request resend budgets: 50 / 2 / 1 (Chromium's caps) |
+| `assertNever` | function | Exhaustiveness helper — call in the `default` branch of a switch over a union (`default: assertNever(x)`) |
 
 The option types speak canonical `@browsercore/contracts` types
 (`ProxyConfig`, `ProfileId`, `Clock`, `Transport`, `CryptoProvider`);
 `@browsercore/proxy` and `@browsercore/profiles` re-export the same canonical
 types, so imports from either name keep compiling. One deliberate exception:
-`CookieJar` still comes from `@browsercore/cookies`. contracts' `CookieJar`
-declaration (`setCookie(url, cookie)`) is not yet reconciled with the jar
-cookies implements (`setCookie(raw, url)`); cookie reconciliation is deferred
-and guarded by drift alarms in cookies 0.2.2.
+`CookieJar` comes from `@browsercore/cookies`. contracts' `CookieJar`
+declaration (`setCookie(url, cookie)`) differs from the jar cookies implements
+(`setCookie(raw, url)`), so the two are not interchangeable; the seam is pinned
+by drift alarms in the cookies test suite.
 
 ## Dependency graph
 
 ```
 @browsercore/fetch
-  └─ @browsercore/http2  @browsercore/http1  @browsercore/cookies  @browsercore/profiles  @browsercore/proxy
-        └─ @browsercore/tls
-              └─ @browsercore/crypto  @browsercore/compression  @browsercore/transport
-                    └─ node:net / node:crypto / node:zlib
+  ├─ @browsercore/http2  @browsercore/http1  @browsercore/proxy
+  ├─ @browsercore/tls  @browsercore/transport
+  │     └─ @browsercore/crypto
+  └─ @browsercore/cookies  @browsercore/profiles  @browsercore/compression  @browsercore/contracts
 ```
 
-No package above `@browsercore/fetch` imports from below it.
+The dependency edges only point down: no package listed under
+`@browsercore/fetch` imports it back. None of them imports a Node builtin
+either — the entire closure is runtime-agnostic (`node:net`, `node:crypto`,
+`node:dns`, `node:events` implementations are injected through the Platform;
+only the composition root imports them).
 
 ## Contributing
 
