@@ -314,7 +314,9 @@ export function createPool(
      * guarded by identity so a late trigger can never remove a NEWER entry
      * re-established under the same key. Two triggers: the transport `close`
      * watcher (server-initiated close while pooled) and the take path (entry
-     * found dead at getConnection time).
+     * found dead at getConnection time). The guard covers the timer too: the
+     * idle deadline belongs to the ENTRY, so a stale trigger from a replaced
+     * connection must never cancel the deadline the incumbent is sitting on.
      *
      * The protocol connection is deliberately NOT closed here: its transport
      * already died (the protocol layer tears itself down on transport close),
@@ -323,8 +325,8 @@ export function createPool(
      * any in-flight dispatch has settled.
      */
     function discardDeadEntry(key: PoolKey, pooled: PooledConnection): void {
-        clearIdleTimer(key);
         if (pool.get(key) === pooled) {
+            clearIdleTimer(key);
             pool.delete(key);
         }
     }
@@ -358,10 +360,11 @@ export function createPool(
      * closing it would waste a healthy socket, and pooling a second entry is
      * impossible (one entry per key). Instead it travels as a one-shot — the
      * caller's `release`/`teardown` retire it (identity mismatch → close), so
-     * it can never leak, and the pool never hands one connection to two
-     * concurrent HTTP/1.1 requests (http1 has no stream multiplexing;
-     * concurrent request() calls on one connection would interleave response
-     * bytes).
+     * it can never leak, and two racing establishes never share one
+     * connection (http1 has no stream multiplexing; concurrent request()
+     * calls on one connection would interleave response bytes). A later TAKE
+     * can still hand a borrowed incumbent to a second taker — that is the
+     * pre-existing shared-entry behavior, untouched here.
      */
     function storeEstablished(key: PoolKey, pooled: PooledConnection, rawTransport: Transport): void {
         const incumbent = pool.get(key);

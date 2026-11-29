@@ -299,7 +299,8 @@ const client = createClient({
 - **HTTP/2 only**: HTTP/1.1 has no equivalent frame; the option is ignored on
   h1 connections.
 - **Errors**: invalid values (negative or non-finite `idleMs`/`hungMs`) fail
-  the connection with `InvalidOptionError` before any byte is written; the
+  the connection with `InvalidOptionError` before any HTTP/2 byte is written
+  (the TLS handshake below the h2 layer has already run at that point); the
   hung-check failure surfaces as `Http2PingTimeoutError`.
 - **Client-level only**: a per-request override would need its own
   connection-pool key, so there is deliberately no per-request option —

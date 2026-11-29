@@ -21,7 +21,7 @@ import { createClient } from "../src/client.js";
 import { createPool, type ConnectionPool } from "../src/pool.js";
 import { AbortError } from "../src/errors.js";
 import { parseUrl } from "../src/url.js";
-import type { ParsedUrl } from "../src/types.js";
+import type { Clock, ParsedUrl, TimerHandle } from "../src/types.js";
 import { stubEvents } from "./helpers/test-platform.js";
 import { H2FakeTransport } from "./h2-server.js";
 
@@ -67,6 +67,95 @@ class IdentityTransport extends EventEmitter implements Transport {
     /** Flip to closed WITHOUT emitting `close` and without counting a close(). */
     public killSilently(): void {
         this._state = { state: "closed", reason: { kind: "remote_close" } };
+    }
+
+    /**
+     * Deliver the `close` event for an already-dead transport — the model for
+     * a close event that arrives LATE, after the pool replaced the connection
+     * (the state flipped first; the event was only processed now).
+     */
+    public emitLateClose(): void {
+        this.emit("close", false);
+    }
+}
+
+/** A scheduled virtual timer. The object itself is the opaque TimerHandle. */
+interface VirtualTimer {
+    readonly dueMs: number;
+    readonly sequence: number;
+    fire(): void;
+}
+
+/**
+ * Manual-advance Clock: `advance()` moves monotonic time and synchronously
+ * fires every timer whose deadline has passed, in due-then-FIFO order. The
+ * pool's idle-eviction timers arm on it, so deadline assertions are exact
+ * virtual instants with zero real timers.
+ */
+class ManualClock implements Clock {
+    private monoMs = 0;
+    private nextSequence = 0;
+    private readonly pending = new Set<VirtualTimer>();
+    /** Milliseconds of every `setTimeout` call, in order — arm-count assertions. */
+    public readonly arms: number[] = [];
+
+    public now(): number {
+        return 1_700_000_000_000 + this.monoMs;
+    }
+
+    public monotonic(): number {
+        return this.monoMs;
+    }
+
+    public sleep(ms: number): Promise<void> {
+        return new Promise<void>((resolve) => {
+            this.setTimeout(ms, resolve);
+        });
+    }
+
+    public setTimeout(ms: number, fn: () => void): TimerHandle {
+        const timer: VirtualTimer = {
+            dueMs: this.monoMs + ms,
+            sequence: this.nextSequence++,
+            fire: fn,
+        };
+        this.pending.add(timer);
+        this.arms.push(ms);
+        return timer;
+    }
+
+    public clearTimeout(handle: TimerHandle): void {
+        this.pending.delete(handle as VirtualTimer);
+    }
+
+    public advance(deltaMs: number): void {
+        const targetMs = this.monoMs + deltaMs;
+        for (;;) {
+            let next: VirtualTimer | undefined;
+            for (const timer of this.pending) {
+                if (timer.dueMs > targetMs) {
+                    continue;
+                }
+                if (
+                    next === undefined ||
+                    timer.dueMs < next.dueMs ||
+                    (timer.dueMs === next.dueMs && timer.sequence < next.sequence)
+                ) {
+                    next = timer;
+                }
+            }
+            if (next === undefined) {
+                break;
+            }
+            this.pending.delete(next);
+            this.monoMs = Math.max(this.monoMs, next.dueMs);
+            next.fire();
+        }
+        this.monoMs = targetMs;
+    }
+
+    public get pendingCount(): number {
+        return this.pending.size;
     }
 }
 
@@ -127,7 +216,7 @@ const lookup = (_id: ProfileId): BrowserProfile | undefined => undefined;
 const url = (s: string): ParsedUrl => parseUrl(s);
 
 /** A pool whose Nth dial returns gated transport N (resolve the gate to let the establish finish). */
-function makeGatedPool(): {
+function makeGatedPool(opts?: { idleTimeoutMs?: number; clock?: Clock }): {
     pool: ConnectionPool;
     gates: Gate[];
     transports: IdentityTransport[];
@@ -137,6 +226,10 @@ function makeGatedPool(): {
     const pool = createPool(
         {
             events: stubEvents(),
+            // Conditional spreads keep the keys ABSENT (not undefined) under
+            // exactOptionalPropertyTypes when the option is not requested.
+            ...(opts?.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: opts.idleTimeoutMs }),
+            ...(opts?.clock === undefined ? {} : { clock: opts.clock }),
             transportFactory: (host, port) => {
                 void host;
                 void port;
@@ -280,6 +373,249 @@ describe("pool — concurrent establishes for one key (identity bookkeeping)", (
         } finally {
             await pool.drain();
         }
+    });
+});
+
+describe("pool — idle deadlines survive stale triggers (manual clock)", () => {
+    it("a replaced connection's late close event must not cancel the incumbent's idle deadline", async () => {
+        const clock = new ManualClock();
+        const { pool, gates, transports } = makeGatedPool({ idleTimeoutMs: 300, clock });
+        try {
+            gates[0]?.resolve();
+            await pool.getConnection(url("http://example.com/"), undefined);
+            expect(clock.arms).toEqual([300]);
+
+            // C1 dies silently; the next take discards it and stores C2
+            // (deadline re-armed), and C2's release re-arms it again. One
+            // live timer remains — C2's.
+            transports[0]?.killSilently();
+            gates[1]?.resolve();
+            const c2 = await pool.getConnection(url("http://example.com/"), undefined);
+            pool.release(url("http://example.com/"), undefined, c2);
+            expect(clock.arms).toEqual([300, 300, 300]);
+            expect(clock.pendingCount).toBe(1);
+
+            // The REPLACED connection's close event finally arrives: a stale
+            // trigger (identity mismatch) that must leave C2's deadline —
+            // and every other timer — exactly as it was.
+            transports[0]?.emitLateClose();
+            await flush();
+            expect(clock.pendingCount).toBe(1);
+            expect(clock.arms).toEqual([300, 300, 300]);
+
+            // C2 is evicted exactly at its OWN deadline: alive one virtual
+            // ms short, evicted on the dot.
+            clock.advance(299);
+            await flush();
+            expect(transports[1]?.state.state).toBe("open");
+            clock.advance(1);
+            await flush();
+            expect(transports[1]?.state.state).toBe("closed");
+        } finally {
+            await pool.drain();
+        }
+    });
+});
+
+describe("pool — interleaving pinning (identity bookkeeping)", () => {
+    it("three concurrent takes on an empty key: first completer stores, later completers are one-shots retired exactly once", async () => {
+        const { pool, gates, transports } = makeGatedPool();
+        try {
+            const p1 = pool.getConnection(url("http://example.com/"), undefined);
+            const p2 = pool.getConnection(url("http://example.com/"), undefined);
+            const p3 = pool.getConnection(url("http://example.com/"), undefined);
+            gates[0]?.resolve();
+            const c1 = await p1;
+            gates[1]?.resolve();
+            const c2 = await p2;
+            gates[2]?.resolve();
+            const c3 = await p3;
+            expect(transports).toHaveLength(3);
+            expect(c2).not.toBe(c1);
+            expect(c3).not.toBe(c1);
+            expect(c3).not.toBe(c2);
+
+            // Ownership sits with the first completer: a fresh take reuses c1.
+            const again = await pool.getConnection(url("http://example.com/"), undefined);
+            expect(again).toBe(c1);
+
+            // Each one-shot retires exactly once, at its own release; the
+            // pooled entry is untouched by the retirements.
+            pool.release(url("http://example.com/"), undefined, c2);
+            pool.release(url("http://example.com/"), undefined, c3);
+            await flush();
+            expect(transports[0]?.closeCount).toBe(0);
+            expect(transports[1]?.closeCount).toBe(1);
+            expect(transports[2]?.closeCount).toBe(1);
+            expect(await pool.getConnection(url("http://example.com/"), undefined)).toBe(c1);
+            expect(transports).toHaveLength(3);
+        } finally {
+            await pool.drain();
+        }
+    });
+
+    it("ownership is completion order, not call order: the loser-completing-first stores", async () => {
+        const { pool, gates, transports } = makeGatedPool();
+        try {
+            const p1 = pool.getConnection(url("http://example.com/"), undefined);
+            const p2 = pool.getConnection(url("http://example.com/"), undefined);
+            // The SECOND dial completes first: its connection stores, and the
+            // FIRST caller's connection becomes the one-shot.
+            gates[1]?.resolve();
+            const c2 = await p2;
+            gates[0]?.resolve();
+            const c1 = await p1;
+            expect(c1).not.toBe(c2);
+            expect(await pool.getConnection(url("http://example.com/"), undefined)).toBe(c2);
+            pool.release(url("http://example.com/"), undefined, c1);
+            await flush();
+            expect(transports[0]?.closeCount).toBe(1);
+            expect(transports[1]?.closeCount).toBe(0);
+        } finally {
+            await pool.drain();
+        }
+    });
+
+    it("a late completer over a DEAD incumbent is pooled; the stale handed-out connections retire at release", async () => {
+        const { pool, gates, transports } = makeGatedPool();
+        try {
+            gates[0]?.resolve();
+            const c1 = await pool.getConnection(url("http://example.com/"), undefined);
+            transports[0]?.killSilently();
+            // Two racers dial: the take discarded the dead entry before both.
+            const p2 = pool.getConnection(url("http://example.com/"), undefined);
+            const p3 = pool.getConnection(url("http://example.com/"), undefined);
+            gates[1]?.resolve();
+            const c2 = await p2; // stores into the empty key
+            // C2 dies BEFORE the third completer finishes: at store time the
+            // key holds a DEAD incumbent, which the store discards.
+            transports[1]?.killSilently();
+            gates[2]?.resolve();
+            const c3 = await p3;
+            expect(c3).not.toBe(c2);
+            expect(await pool.getConnection(url("http://example.com/"), undefined)).toBe(c3);
+            expect(transports).toHaveLength(3);
+            // The stale handed-out connections retire at their releases
+            // (both were already dead — the retirement adds no second close)
+            // and never touch the live incumbent.
+            pool.release(url("http://example.com/"), undefined, c1);
+            pool.release(url("http://example.com/"), undefined, c2);
+            await flush();
+            expect(transports[0]?.state.state).toBe("closed");
+            expect(transports[1]?.state.state).toBe("closed");
+            expect(transports[2]?.closeCount).toBe(0);
+            expect(transports[2]?.state.state).toBe("open");
+        } finally {
+            await pool.drain();
+        }
+    });
+
+    it("a server close racing a release: no resurrection, no re-armed timer", async () => {
+        const clock = new ManualClock();
+        const { pool, gates, transports } = makeGatedPool({ idleTimeoutMs: 300, clock });
+        gates[0]?.resolve();
+        const c1 = await pool.getConnection(url("http://example.com/"), undefined);
+        pool.release(url("http://example.com/"), undefined, c1);
+        expect(clock.pendingCount).toBe(1);
+
+        // The server's close event arrives first: the entry is evicted and
+        // its deadline cleared.
+        transports[0]?.close();
+        await flush();
+        expect(clock.pendingCount).toBe(0);
+        expect(transports[0]?.closeCount).toBe(1);
+
+        // The racing release lands after the eviction: identity mismatch —
+        // the retired connection is closed (harmlessly), the entry stays
+        // gone, and no idle timer re-appears.
+        expect(() => pool.release(url("http://example.com/"), undefined, c1)).not.toThrow();
+        await flush();
+        expect(clock.pendingCount).toBe(0);
+        expect(transports[0]?.closeCount).toBe(1);
+        clock.advance(1_000);
+        await flush();
+        expect(transports).toHaveLength(1);
+
+        // The key is genuinely empty: the next take dials fresh.
+        gates[1]?.resolve();
+        const c2 = await pool.getConnection(url("http://example.com/"), undefined);
+        expect(transports).toHaveLength(2);
+        expect(c2).not.toBe(c1);
+        expect(clock.pendingCount).toBe(1);
+    });
+
+    it("release of a replaced-while-borrowed connection does not restart the incumbent's deadline", async () => {
+        const clock = new ManualClock();
+        const { pool, gates, transports } = makeGatedPool({ idleTimeoutMs: 300, clock });
+        try {
+            gates[0]?.resolve();
+            const c1 = await pool.getConnection(url("http://example.com/"), undefined);
+            transports[0]?.killSilently();
+            gates[1]?.resolve();
+            await pool.getConnection(url("http://example.com/"), undefined);
+            expect(clock.arms).toEqual([300, 300]);
+            expect(clock.pendingCount).toBe(1);
+
+            // The stale borrower returns its REPLACED connection: C2's
+            // deadline must not be re-armed (releasing a connection that is
+            // no longer the entry has nothing to do with the incumbent).
+            pool.release(url("http://example.com/"), undefined, c1);
+            expect(clock.arms).toEqual([300, 300]);
+            expect(clock.pendingCount).toBe(1);
+
+            // C2 is evicted exactly at its original deadline.
+            clock.advance(299);
+            await flush();
+            expect(transports[1]?.state.state).toBe("open");
+            clock.advance(1);
+            await flush();
+            expect(transports[1]?.state.state).toBe("closed");
+        } finally {
+            await pool.drain();
+        }
+    });
+
+    it("drain closes pooled entries and leaves an in-flight one-shot to its own release", async () => {
+        const { pool, gates, transports } = makeGatedPool();
+        // Both takes race on the empty key (gated): c1 stores, c2 is a one-shot.
+        const p1 = pool.getConnection(url("http://example.com/"), undefined);
+        const p2 = pool.getConnection(url("http://example.com/"), undefined);
+        gates[0]?.resolve();
+        const c1 = await p1;
+        gates[1]?.resolve();
+        const c2 = await p2;
+        expect(c2).not.toBe(c1);
+
+        await pool.drain();
+        // The POOLED entry was drained; the one-shot was not drain's to close.
+        expect(transports[0]?.closeCount).toBe(1);
+        expect(transports[1]?.closeCount).toBe(0);
+        expect(transports[1]?.state.state).toBe("open");
+
+        // The one-shot's borrower still returns it: retired exactly once.
+        pool.release(url("http://example.com/"), undefined, c2);
+        await flush();
+        expect(transports[1]?.closeCount).toBe(1);
+    });
+
+    it("teardown then release (double retirement) closes the raw dial exactly once and does not throw", async () => {
+        const { pool, gates, transports } = makeGatedPool();
+        gates[0]?.resolve();
+        const c1 = await pool.getConnection(url("http://example.com/"), undefined);
+
+        expect(() => pool.teardown(url("http://example.com/"), undefined, c1)).not.toThrow();
+        expect(transports[0]?.closeCount).toBe(1);
+        expect(() => pool.release(url("http://example.com/"), undefined, c1)).not.toThrow();
+        await flush();
+        // The raw dial saw exactly one close (the force close); the late
+        // release added no second one.
+        expect(transports[0]?.closeCount).toBe(1);
+
+        // The pool survived the double retirement: a fresh take dials.
+        gates[1]?.resolve();
+        const c2 = await pool.getConnection(url("http://example.com/"), undefined);
+        expect(transports).toHaveLength(2);
+        expect(c2).not.toBe(c1);
     });
 });
 
