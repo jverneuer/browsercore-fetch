@@ -269,6 +269,71 @@ const client = createClient({
 });
 ```
 
+### TLS policy pass-through (`tls`)
+
+`FetchClientOptions.tls` carries the certificate-verification POLICY of
+`@browsercore/tls` onto every TLS connection the client dials — direct and
+proxied (TLS always terminates at the origin, never at the proxy) — with
+`TlsPolicy` being exactly the slice of tls's `TlsOptions` that package
+documents as caller policy: `certificateVerification`
+(`"none"` / `"chrome"` / `"custom"`), the `certificatePolicy` sub-policy of
+the `"chrome"`/`"custom"` modes, and the raw-DER `trustAnchors` field. The
+object is threaded VERBATIM into the `connectTls` options: fetch adds no
+policy of its own, and every default on the surface is tls's default — the
+README of @browsercore/tls ("Certificate verification modes") owns the
+per-mode semantics and the sub-policy flags.
+
+```ts
+const client = createClient({
+    platform,
+    tls: { certificateVerification: "chrome" },
+});
+```
+
+- **Anchor resolution order.** When a verifying mode is requested, the
+  anchors are, in order: `tls.trustAnchors` / `tls.certificatePolicy.trustAnchors`
+  (the caller's explicit store), then the client-level `trustAnchors` option,
+  then the runtime's own root store `platform.trust.rootStore()` — resolved
+  lazily (only when a mode actually needs it), at most once per client, and
+  validated + copied + frozen exactly like the `trustAnchors` option.
+  `certificateVerification: "chrome"` therefore works out of the box against
+  the runtime's bundled root store.
+- **Every anchor source is validated eagerly**: each entry must be a non-empty
+  byte view of raw DER bytes; violations raise `FetchConfigError` at
+  `createClient`, never a per-connection error. Carrying anchors through BOTH
+  `trustAnchors` and `tls.trustAnchors` (two fetch keys, one `connectTls`
+  field) is ambiguous and raises `FetchConfigError` at `createClient` too.
+- **Where fetch stops.** Fetch adds no policy of its own. The DEFAULT is
+  tls's default, and it says so plainly: with no `tls` option (and no
+  `trustAnchors`) a connection runs hostname-only — no certificate-path
+  validation — unless anchors or a verification mode say otherwise. The
+  default lives in tls; the flip of it is tracked in
+  jverneuer/browsercore-tls#96, and fetch threads the option without adding
+  an opinion. Conflicting combinations WITHIN the
+  tls surface (e.g. `tls.trustAnchors` together with
+  `tls.certificatePolicy.trustAnchors`) are threaded verbatim and rejected by
+  tls itself with its typed option error before any I/O.
+- **Verifying modes need an anchor source**: `"chrome"`/`"custom"` with no
+  explicit anchors and no `platform.trust.rootStore` capability (or an empty
+  runtime store) raise `FetchConfigError` at `createClient` — before any I/O.
+- **No fingerprint overrides.** `TlsPolicy` carries the certificate surface
+  only. Every fingerprint-owning field — the browser profile and the
+  ClientHello it controls (cipher suites, extension order, key shares,
+  signature algorithms), plus ALPN and the SNI server name — stays
+  profile-owned; a key outside the policy surface inside the `tls` object
+  raises `FetchConfigError` at `createClient` naming the key. Likewise
+  `crypto`/`events`/`compression`/`clock` (platform adapters fetch wires
+  itself) and per-connection knobs (`transport`, `handshakeTimeoutMs`,
+  `onDebug`, `resumptionTicket`) are rejected there — the option is a policy
+  dial, not a second `connectTls` surface.
+- **Survives redirects, resends and proxies**: the resolved policy is
+  client-level state — every fresh dial (a redirect, a stale-connection
+  resend, a CONNECT tunnel) carries the same options and the same frozen
+  anchor copy.
+- **Client-level only**: a per-request override would need its own
+  connection-pool key, so there is deliberately no per-request option —
+  create a second client instead.
+
 ### HTTP/2 preface PING connection check (opt-in)
 
 `FetchClientOptions.prefacePing` enables the HTTP/2 preface-PING connection
@@ -347,7 +412,8 @@ HEADERS frames from the active browser profile:
 | `fetch()` | function | Top-level convenience, creates a default client |
 | `createClient()` | function | Build a reusable client with defaults |
 | `FetchClient` | interface | Reusable client (fetch + close) |
-| `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, prefacePing, Platform) |
+| `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, tls, prefacePing, Platform) |
+| `TlsPolicy` | type alias | The certificate-verification option surface threaded through `FetchClientOptions.tls` — a pick of `@browsercore/tls`'s `TlsOptions`: `certificateVerification`, `certificatePolicy`, `trustAnchors` |
 | `PrefacePingOptions` | type re-export | `prefacePing` option shape (`idleMs` / `hungMs`), canonical home `@browsercore/http2` |
 | `FetchOptions` | interface | Per-request options (method, headers, body, profile, signal, …) |
 | `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone(), getHeaderValues(), getSetCookie()) |

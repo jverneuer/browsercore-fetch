@@ -15,6 +15,10 @@ import type { Clock, ProfileId, ProxyConfig, TimerHandle } from "@browsercore/co
 // cookies 0.2.2 guard the seam until that wave lands. Switching this
 // import early would type-check against a shape nothing implements.
 import type { CookieJar } from "@browsercore/cookies";
+// The certificate-policy option shapes are canonical in @browsercore/tls —
+// the surface a TLS handshake accepts is that package's contract (the same
+// rule `PrefacePingOptions` follows with @browsercore/http2).
+import type { TlsOptions } from "@browsercore/tls";
 
 /** Branded request identifier for logging / correlation. */
 export type FetchRequestId = string & { __brand: "FetchRequestId" };
@@ -77,6 +81,28 @@ export interface FetchOptions {
     /** Abort signal — cancels the request when triggered. */
     readonly signal?: AbortSignal;
 }
+
+/**
+ * The certificate-verification POLICY surface of `@browsercore/tls` — the
+ * slice of `TlsOptions` that package documents as caller policy (its README,
+ * "Certificate verification modes"): the verification mode
+ * (`"none"` / `"chrome"` / `"custom"`), the sub-policy for the
+ * `"chrome"`/`"custom"` modes (`CertificatePolicy`), and the legacy raw-DER
+ * trust-anchor field. `FetchClientOptions.tls` carries this object VERBATIM
+ * onto every TLS connection the client dials — fetch adds no opinion of its
+ * own; every default on the surface is @browsercore/tls's default.
+ *
+ * Everything else on `TlsOptions` belongs to another owner and is rejected at
+ * `createClient` when a caller puts it here: the fingerprint-owning fields
+ * (`profile`, cipher suites, extension order, key shares, signature
+ * algorithms, ALPN, `serverName`) stay owned by the browser profile, and
+ * `crypto`/`events`/`compression`/`clock` are platform adapters fetch injects
+ * itself.
+ */
+export type TlsPolicy = Pick<
+    TlsOptions,
+    "certificateVerification" | "certificatePolicy" | "trustAnchors"
+>;
 
 /**
  * Structural view of the response-header container a protocol layer hands to

@@ -45,7 +45,7 @@ import {
 import { adaptTlsToTransport } from "./tls-adapter.js";
 import { bodyKind, buildResponse, readContentEncoding } from "./response.js";
 import { defaultPort, originString, requestTarget } from "./url.js";
-import type { FetchResponse, ParsedUrl } from "./types.js";
+import type { FetchResponse, ParsedUrl, TlsPolicy } from "./types.js";
 
 /** Set of HTTP methods the fetch surface accepts (exhaustive over FetchMethod). */
 const FETCH_METHODS: ReadonlySet<string> = new Set([
@@ -309,6 +309,20 @@ export async function establishConnection(
      * — the wire behaviour http2 shipped before the option existed.
      */
     prefacePing?: PrefacePingOptions,
+    /**
+     * The client-resolved certificate-verification policy
+     * (`FetchClientOptions.tls` — a {@link TlsPolicy}): the
+     * @browsercore/tls surface that package documents as caller policy,
+     * validated + resolved once at `createClient` (surface keys checked,
+     * anchors copied + frozen, runtime root store resolved when a verifying
+     * mode needs it) and threaded VERBATIM from here on — fetch adds no
+     * opinion of its own at the dial; this is where the policy lands. The
+     * conditional spread keeps every policy key ABSENT (not `undefined`) when
+     * the option is unset: with no `tls` option the `connectTls` options are
+     * byte-identical to the pre-policy shape (pinned in
+     * tests/tls-policy.test.ts).
+     */
+    tlsPolicy?: TlsPolicy,
 ): Promise<PooledConnection> {
     const tlsConfig = profileToTlsConfig(profile, serverName);
     const tls = await connectTls({
@@ -330,6 +344,24 @@ export async function establishConnection(
         // exactOptionalPropertyTypes when the option is off — pinning today's
         // wire shape exactly.
         ...(trustAnchors === undefined || trustAnchors.length === 0 ? {} : { trustAnchors }),
+        // The resolved certificate-policy surface — verification mode,
+        // sub-policy, and any anchors the caller carried through `tls`. Each
+        // key is conditional, so with no `tls` option NONE of them is added
+        // (not even as `undefined`): the connectTls options then stay
+        // byte-identical to the shape this dial always handed over. When
+        // present, every value is threaded verbatim — fetch adds no policy of
+        // its own; conflicting option combinations are tls's typed option
+        // error, raised before any transport I/O.
+        ...(tlsPolicy === undefined
+            ? {}
+            : {
+                  ...(tlsPolicy.certificateVerification === undefined
+                      ? {}
+                      : { certificateVerification: tlsPolicy.certificateVerification }),
+                  ...(tlsPolicy.certificatePolicy === undefined
+                      ? {} : { certificatePolicy: tlsPolicy.certificatePolicy }),
+                  ...(tlsPolicy.trustAnchors === undefined ? {} : { trustAnchors: tlsPolicy.trustAnchors }),
+              }),
     });
     const alpn = tls.alpnProtocol;
     // Adapt the TLS connection to the Transport interface for the HTTP layer.
