@@ -1,6 +1,6 @@
 {
     "name": "@browsercore/fetch",
-    "version": "0.2.34",
+    "version": "0.2.35",
     "description": "Developer-facing high-level HTTP API. Composes transport, tls, http1, http2, profiles, and cookies into a single fetch() surface.",
     "repository": {
         "type": "git",
@@ -54,8 +54,8 @@
         "@browsercore/contracts": "^0.2.11",
         "@browsercore/cookies": "0.2.3",
         "@browsercore/crypto": "0.2.9",
-        "@browsercore/http1": "0.2.9",
-        "@browsercore/http2": "^0.2.19",
+        "@browsercore/http1": "0.2.10",
+        "@browsercore/http2": "^0.2.20",
         "@browsercore/profiles": "^0.2.8",
         "@browsercore/proxy": "^0.1.5",
         "@browsercore/tls": "^0.4.28",
