@@ -1,12 +1,12 @@
 name: Bug report
-description: Something behaves differently from the browser it should impersonate — or plainly breaks.
+description: Something behaves differently from the browser it should impersonate, or it breaks outright.
 labels: ["bug"]
 body:
   - type: textarea
     id: what-happened
     attributes:
       label: What happened?
-      description: What you saw vs. what you expected. "Real Chrome does X, BrowserCore does Y" is the perfect report.
+      description: What you saw vs. what you expected, for example "Real Chrome does X, BrowserCore does Y".
     validations:
       required: true
   - type: dropdown
@@ -29,13 +29,13 @@ body:
     id: profile
     attributes:
       label: Browser profile (if relevant)
-      description: e.g. "chrome-131" — or "not profile-related".
+      description: e.g. "chrome-131", or "not profile-related".
   - type: textarea
     id: repro
     attributes:
       label: Reproduction
       description: >
-        Minimal code or steps — even "curl works, BrowserCore doesn't" with details helps a lot.
+        Minimal code or steps. Even "curl works, BrowserCore doesn't" with details helps a lot.
         A real browser capture for comparison is gold.
   - type: textarea
     id: logs

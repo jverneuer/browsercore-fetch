@@ -67,7 +67,7 @@ function parseFrame(raw: Uint8Array): Frame {
 No "state via nullable-field combos." Use discriminated unions.
 
 ```ts
-// Bad — allows { state: "open", error: "failed" }
+// Bad: allows { state: "open", error: "failed" }
 interface Connection {
     state: string;
     stream?: Stream;
