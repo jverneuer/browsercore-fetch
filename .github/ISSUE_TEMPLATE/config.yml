@@ -2,7 +2,7 @@ blank_issues_enabled: true
 contact_links:
   - name: Questions & discussion
     url: https://github.com/jverneuer/browsersmith/discussions
-    about: Ask anything before filing an issue — no wrong questions.
+    about: Ask anything before filing an issue. No question is wrong.
   - name: Contribution guide
     url: https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md
     about: How to report bugs well and open pull requests.

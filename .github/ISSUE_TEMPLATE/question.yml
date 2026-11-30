@@ -13,4 +13,4 @@ body:
     id: context
     attributes:
       label: What are you trying to do?
-      description: Optional — helps us answer in terms of your actual use case.
+      description: Optional. It helps us answer in terms of your actual use case.
