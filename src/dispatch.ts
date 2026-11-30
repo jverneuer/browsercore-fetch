@@ -292,13 +292,12 @@ export async function establishConnection(
     crypto: CryptoProvider,
     compression: CompressionProvider | undefined,
     /**
-     * Opt-in trust anchors (raw DER root certificates) for certificate chain
-     * verification — the client resolves + freezes them once, at
-     * `createClient`, and every https dial (direct and proxied) threads the
-     * same copy here. Absent or empty → hostname-only, the historical
-     * behaviour: the key is then OMITTED from the connectTls options (never
-     * passed as `undefined`) so a verification-off handshake hands tls the
-     * exact options object it received before this option existed.
+     * Client-level trust anchors (raw DER root certificates) — the client
+     * resolves + freezes them once, at `createClient`, and every https dial
+     * (direct and proxied) threads the same copy here. They are one source in
+     * the resolution order; when absent the resolved `tls` policy carries
+     * whatever source won (the runtime store included). Absent or empty → the
+     * key is OMITTED from the connectTls options (never passed as `undefined`).
      */
     trustAnchors?: readonly Uint8Array[],
     /**
@@ -313,14 +312,12 @@ export async function establishConnection(
      * The client-resolved certificate-verification policy
      * (`FetchClientOptions.tls` — a {@link TlsPolicy}): the
      * @browsercore/tls surface that package documents as caller policy,
-     * validated + resolved once at `createClient` (surface keys checked,
-     * anchors copied + frozen, runtime root store resolved when a verifying
-     * mode needs it) and threaded VERBATIM from here on — fetch adds no
-     * opinion of its own at the dial; this is where the policy lands. The
-     * conditional spread keeps every policy key ABSENT (not `undefined`) when
-     * the option is unset: with no `tls` option the `connectTls` options are
-     * byte-identical to the pre-policy shape (pinned in
-     * tests/tls-policy.test.ts).
+     * validated + resolved once at `createClient` (surface keys checked, an
+     * absent mode defaulted to `"chrome"`, anchors copied + frozen, runtime
+     * root store resolved when a verifying mode needs it) and threaded from
+     * here on — fetch adds no opinion of its own at the dial; this is where
+     * the policy lands. Every policy key is conditional, so an unresolved key
+     * stays ABSENT (not `undefined`).
      */
     tlsPolicy?: TlsPolicy,
 ): Promise<PooledConnection> {
@@ -336,22 +333,18 @@ export async function establishConnection(
         // compress_certificate (27) and CompressedCertificate replies are
         // expanded; without one, the tls layer strips ext 27 itself.
         ...(compression === undefined ? {} : { compression }),
-        // Opt-in chain verification: with anchors the tls layer builds the
-        // chain to one of them and validates it per its certificate-validation
-        // rules (see the certificate-validation notes in that package's
-        // README), ON TOP of the hostname check it always performs.
-        // The conditional spread keeps the key ABSENT (not `undefined`) under
-        // exactOptionalPropertyTypes when the option is off — pinning today's
-        // wire shape exactly.
+        // Client-level chain verification: with anchors the tls layer builds
+        // the chain to one of them and validates it per its
+        // certificate-validation rules (see the certificate-validation notes
+        // in that package's README), on top of the hostname check it always
+        // performs. The conditional spread keeps the key ABSENT (not
+        // `undefined`) under exactOptionalPropertyTypes when there are none.
         ...(trustAnchors === undefined || trustAnchors.length === 0 ? {} : { trustAnchors }),
         // The resolved certificate-policy surface — verification mode,
-        // sub-policy, and any anchors the caller carried through `tls`. Each
-        // key is conditional, so with no `tls` option NONE of them is added
-        // (not even as `undefined`): the connectTls options then stay
-        // byte-identical to the shape this dial always handed over. When
-        // present, every value is threaded verbatim — fetch adds no policy of
-        // its own; conflicting option combinations are tls's typed option
-        // error, raised before any transport I/O.
+        // sub-policy, and any anchors the resolution settled on. Each key is
+        // conditional, so an unresolved key stays ABSENT (not `undefined`).
+        // Conflicting option combinations are tls's typed option error,
+        // raised before any transport I/O.
         ...(tlsPolicy === undefined
             ? {}
             : {

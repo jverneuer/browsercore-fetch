@@ -75,7 +75,7 @@ describe("stale connection resend — connection-error budget loop", () => {
         events.on(REQUEST_RESEND_EVENT, (payload: unknown) => {
             resends.push(payload as RequestResendEvent);
         });
-        const client = createClient({ events });
+        const client = createClient({ events, tls: { certificateVerification: "none" } });
         try {
             const err = await bounded(client.fetch("http://example.com/loop"), "budget cap to engage").catch((e: unknown) => e);
             expect(err).toBeInstanceOf(FetchError);

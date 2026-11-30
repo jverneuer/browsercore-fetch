@@ -10,9 +10,9 @@
  * sub-policy flags) is tls's own tested behaviour.
  *
  * Pinned here:
- * - absent `tls` → the `connectTls` options object is byte-identical to the
- *   pre-policy shape (exact key set, insertion order, values), and a platform
- *   trust bundle that IS present stays untouched;
+ * - absent `tls` → an explicit `certificateVerification: "chrome"` over the
+ *   runtime root store when one is present (resolved at most once), and
+ *   `FetchConfigError` at createClient when no anchor source exists anywhere;
  * - `certificateVerification: "none"` reaches `connectTls` unchanged, with no
  *   anchor key fabricated;
  * - `"chrome"`/`"custom"` + explicit anchors (either tls anchor field) reach
@@ -247,18 +247,19 @@ async function fetchOnce(client: FetchClient, target = "https://origin.test/"): 
 }
 
 // ---------------------------------------------------------------------------
-// Absent tls — byte-identical shape
+// Absent tls — the chrome default over the runtime store
 // ---------------------------------------------------------------------------
 
-describe("tls policy — absent option keeps today's connectTls shape byte-identical", () => {
-    it("the options object carries exactly today's keys in today's order with today's values", async () => {
-        const { client, events } = makeClient();
+describe("tls policy — absent option resolves to the explicit chrome default", () => {
+    it("an available platform trust bundle supplies the anchors and the mode is explicit", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client, events } = makeClient({ rootStore });
         await fetchOnce(client);
         expect(mockConnectTls).toHaveBeenCalledTimes(1);
         const transport = await mockConnect.mock.results[0]?.value;
         const opts = tlsCallOptions(0);
-        // Exact key set AND insertion order — the pre-policy shape: no key
-        // added, none missing, no key re-ordered.
+        // Exact key set AND insertion order: the pre-policy keys plus the
+        // resolved mode and its store-derived anchors, nothing else.
         expect(Object.keys(opts)).toEqual([
             "transport",
             "serverName",
@@ -266,6 +267,8 @@ describe("tls policy — absent option keeps today's connectTls shape byte-ident
             "alpnProtocols",
             "events",
             "crypto",
+            "certificateVerification",
+            "trustAnchors",
         ]);
         expect(opts["transport"]).toBe(transport);
         expect(opts["serverName"]).toBe("origin.test");
@@ -292,29 +295,44 @@ describe("tls policy — absent option keeps today's connectTls shape byte-ident
         expect(opts["alpnProtocols"]).toEqual(["h2", "http/1.1"]);
         expect(opts["events"]).toBe(events);
         expect(opts["crypto"]).toBe(stubCrypto);
+        expect(opts["certificateVerification"]).toBe("chrome");
+        const received = opts["trustAnchors"] as readonly Uint8Array[];
+        expect(received).toEqual([STORE_DER_A]);
+        expect(Object.isFrozen(received)).toBe(true);
+        expect(rootStore).toHaveBeenCalledTimes(1);
     });
 
-    it("a platform trust bundle that IS present is never consulted without a tls option", async () => {
-        // Mutation guard: root-store resolution must key on the tls option,
-        // not on the platform capability's mere presence.
+    it("the platform trust bundle is consulted WITHOUT a tls option too (the default verifies)", async () => {
+        // The default is Chrome-style verification: an available runtime
+        // store is the last anchor source, whether or not `tls` was passed.
         const rootStore = vi.fn(() => [STORE_DER_A]);
         const { client } = makeClient({ rootStore });
         await fetchOnce(client);
         expect(mockConnectTls).toHaveBeenCalledTimes(1);
-        expect(rootStore).not.toHaveBeenCalled();
+        expect(rootStore).toHaveBeenCalledTimes(1);
         const opts = tlsCallOptions(0);
-        expect("trustAnchors" in opts).toBe(false);
-        expect("certificateVerification" in opts).toBe(false);
+        expect(opts["certificateVerification"]).toBe("chrome");
+        expect(opts["trustAnchors"]).toEqual([STORE_DER_A]);
         expect("certificatePolicy" in opts).toBe(false);
     });
 
-    it("the client-level trustAnchors option keeps threading exactly as before", async () => {
-        const { client } = makeClient({ trustAnchors: [ROOT_DER] });
+    it("absent tls with no anchor source anywhere raises FetchConfigError at createClient", () => {
+        // No tls option, no client anchors, no platform store: the default
+        // cannot verify, so construction fails before any I/O.
+        expect(() => makeClient()).toThrow(FetchConfigError);
+        expect(mockConnectTls).not.toHaveBeenCalled();
+    });
+
+    it("the client-level trustAnchors option threads under the explicit chrome mode", async () => {
+        const rootStore = vi.fn(() => [STORE_DER_A]);
+        const { client } = makeClient({ trustAnchors: [ROOT_DER], rootStore });
         await fetchOnce(client);
         const opts = tlsCallOptions(0);
+        expect(opts["certificateVerification"]).toBe("chrome");
         expect(opts["trustAnchors"]).toEqual([ROOT_DER]);
-        expect("certificateVerification" in opts).toBe(false);
         expect("certificatePolicy" in opts).toBe(false);
+        // Explicit anchors win: the store stays untouched.
+        expect(rootStore).not.toHaveBeenCalled();
     });
 });
 
@@ -690,15 +708,15 @@ describe("tls policy — createClient validation (typed FetchConfigError, before
         }
     });
 
-    it("tls: null behaves exactly like an absent option (a JS caller is not punished)", async () => {
+    it("tls: null behaves exactly like an absent option (the chrome default applies)", async () => {
         const rootStore = vi.fn(() => [STORE_DER_A]);
         const { client } = makeClient({ tls: null as unknown as TlsPolicy, rootStore });
         await fetchOnce(client);
         const opts = tlsCallOptions(0);
-        expect("certificateVerification" in opts).toBe(false);
+        expect(opts["certificateVerification"]).toBe("chrome");
         expect("certificatePolicy" in opts).toBe(false);
-        expect("trustAnchors" in opts).toBe(false);
-        expect(rootStore).not.toHaveBeenCalled();
+        expect(opts["trustAnchors"]).toEqual([STORE_DER_A]);
+        expect(rootStore).toHaveBeenCalledTimes(1);
     });
 
     it("tls.certificatePolicy: null behaves like an absent policy (the store applies)", async () => {

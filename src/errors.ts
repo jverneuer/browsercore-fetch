@@ -50,10 +50,12 @@ export class FetchError extends Error {
  * The client's own configuration is invalid — raised at `createClient`,
  * before any request is issued.
  *
- * The opt-in trust anchors (`FetchClientOptions.trustAnchors`) validate their
- * entries eagerly at this boundary: a non-`Uint8Array` entry or an empty DER
- * buffer can never build a chain, so failing at construction surfaces the
- * misconfiguration at the call site instead of on some later TLS handshake.
+ * Trust-anchor entries (the client-level `trustAnchors` option and the `tls`
+ * anchor fields) validate eagerly at this boundary: a non-`Uint8Array` entry
+ * or an empty DER buffer can never build a chain, so failing at construction
+ * surfaces the misconfiguration at the call site instead of on some later TLS
+ * handshake. A verifying mode with no anchor source anywhere raises here too,
+ * before any I/O.
  */
 export class FetchConfigError extends FetchError {
     public override readonly kind = "FetchConfigError" as const;

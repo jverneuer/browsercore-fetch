@@ -1,5 +1,5 @@
 /**
- * Trust-anchor plumbing tests (opt-in certificate chain verification).
+ * Trust-anchor plumbing tests (the anchor sources of the default verification).
  *
  * fetch's test platform uses a deterministic crypto provider that cannot run
  * a real TLS handshake, so these tests pin the PLUMBING precisely: the
@@ -13,8 +13,8 @@
  *
  * Covered here: client → PoolOptions → establishConnection → connectTls on
  * BOTH dial paths (direct TCP and HTTP CONNECT proxy), the freeze/copy
- * semantics at createClient, the eager entry validation, and the
- * hostname-only default (no option, empty array, plain http targets).
+ * semantics at createClient, the eager entry validation, the runtime root
+ * store fallback for an anchor-less client, and plain http targets.
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -143,7 +143,12 @@ beforeEach(() => {
 
 /** Build a client on the REAL dial path (no transportFactory seam). */
 function makeClient(
-    opts: { trustAnchors?: readonly Uint8Array[]; proxy?: ProxyConfig; net?: Net } = {},
+    opts: {
+        trustAnchors?: readonly Uint8Array[];
+        proxy?: ProxyConfig;
+        net?: Net;
+        rootStore?: () => readonly Uint8Array[];
+    } = {},
 ): FetchClient {
     return createClient({
         events: stubEvents(),
@@ -157,6 +162,7 @@ function makeClient(
         // exactOptionalPropertyTypes — the same pattern the src uses.
         ...(opts.proxy === undefined ? {} : { proxy: opts.proxy }),
         ...(opts.trustAnchors === undefined ? {} : { trustAnchors: opts.trustAnchors }),
+        ...(opts.rootStore === undefined ? {} : { platform: { trust: { rootStore: opts.rootStore } } }),
     });
 }
 
@@ -200,21 +206,39 @@ describe("trustAnchors — direct https dial path", () => {
         expect(anchors[0]).not.toBe(ROOT_DER);
     });
 
-    it("absent anchors: connectTls receives NO trustAnchors property (hostname-only, pinned)", async () => {
-        const client = makeClient();
+    it("absent anchors: the platform root store supplies them, the mode explicit", async () => {
+        // The default is Chrome-style verification; with no explicit anchor
+        // source the runtime store is the last source in the resolution order.
+        const rootStore = vi.fn(() => [ROOT_DER]);
+        const client = makeClient({ rootStore });
         const response = await fetchOnce(client);
         expect(response).toBeDefined();
         expect(mockConnectTls).toHaveBeenCalledTimes(1);
-        // The key must be ABSENT, not present-with-undefined: the handshake
-        // options object stays byte-identical to the pre-anchor behaviour.
-        expect("trustAnchors" in tlsCallOptions(0)).toBe(false);
+        const opts = tlsCallOptions(0);
+        expect(opts["certificateVerification"]).toBe("chrome");
+        const received = opts["trustAnchors"] as readonly Uint8Array[];
+        expect(received).toEqual([ROOT_DER]);
+        expect(Object.isFrozen(received)).toBe(true);
+        expect(rootStore).toHaveBeenCalledTimes(1);
     });
 
-    it("empty anchors array behaves exactly like absent (no property)", async () => {
-        const client = makeClient({ trustAnchors: [] });
+    it("empty anchors array behaves exactly like absent (the store applies)", async () => {
+        // Present-but-empty counts as "no anchors given": the next source in
+        // the order — here the runtime store — applies instead of an explicit
+        // empty store reaching tls.
+        const rootStore = vi.fn(() => [ROOT_DER]);
+        const client = makeClient({ trustAnchors: [], rootStore });
         await fetchOnce(client);
         expect(mockConnectTls).toHaveBeenCalledTimes(1);
-        expect("trustAnchors" in tlsCallOptions(0)).toBe(false);
+        expect(tlsCallOptions(0)["trustAnchors"]).toEqual([ROOT_DER]);
+        expect(rootStore).toHaveBeenCalledTimes(1);
+    });
+
+    it("absent anchors and no root store anywhere raises FetchConfigError at createClient", () => {
+        // The default verifies, so a client with no anchor source cannot be
+        // constructed — before any I/O, not on some later handshake.
+        expect(() => makeClient()).toThrow(FetchConfigError);
+        expect(mockConnectTls).not.toHaveBeenCalled();
     });
 
     it("mutating the caller's array and buffers after createClient changes nothing", async () => {

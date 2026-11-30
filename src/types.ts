@@ -86,11 +86,13 @@ export interface FetchOptions {
  * The certificate-verification POLICY surface of `@browsercore/tls` — the
  * slice of `TlsOptions` that package documents as caller policy (its README,
  * "Certificate verification modes"): the verification mode
- * (`"none"` / `"chrome"` / `"custom"`), the sub-policy for the
- * `"chrome"`/`"custom"` modes (`CertificatePolicy`), and the legacy raw-DER
- * trust-anchor field. `FetchClientOptions.tls` carries this object VERBATIM
- * onto every TLS connection the client dials — fetch adds no opinion of its
- * own; every default on the surface is @browsercore/tls's default.
+ * (`"none"` / `"chrome"` / `"custom"`), the sub-policy for the `"custom"`
+ * mode (`CertificatePolicy`), and the raw-DER trust-anchor field.
+ * `FetchClientOptions.tls` resolves this surface ONCE at `createClient`:
+ * an absent mode becomes an explicit `"chrome"`, anchors are validated +
+ * copied + frozen, and a verifying mode with no anchor source anywhere falls
+ * back to the runtime root store (or raises `FetchConfigError`). The resolved
+ * policy is threaded onto every TLS connection the client dials.
  *
  * Everything else on `TlsOptions` belongs to another owner and is rejected at
  * `createClient` when a caller puts it here: the fingerprint-owning fields

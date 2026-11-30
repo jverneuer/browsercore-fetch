@@ -122,26 +122,26 @@ export interface PoolOptions {
      */
     clock?: Clock;
     /**
-     * Opt-in trust anchors for certificate chain verification (raw
-     * DER-encoded root certificates). The client validates + freezes them
-     * once, at `createClient`, and threads the same frozen copy here; every
-     * https dial — DIRECT and PROXIED (TLS always terminates at the origin,
-     * never at the proxy) — hands them to `establishConnection`, which passes
-     * them on to `connectTls`. Absent or empty → hostname-only, the
-     * historical behaviour. Pool entries are per client, so the anchors
-     * naturally live exactly as long as the connections they verify.
+     * Client-level trust anchors (raw DER-encoded root certificates). The
+     * client validates + freezes them once, at `createClient`, and threads the
+     * same frozen copy here; every https dial — DIRECT and PROXIED (TLS always
+     * terminates at the origin, never at the proxy) — hands them to
+     * `establishConnection`, which passes them on to `connectTls`. They are
+     * one source in the resolution order; when absent, `tls` carries whatever
+     * source won. Pool entries are per client, so the anchors naturally live
+     * exactly as long as the connections they verify.
      */
     trustAnchors?: readonly Uint8Array[];
     /**
      * The client-resolved certificate-verification policy
      * (`FetchClientOptions.tls` — a {@link TlsPolicy}): the
      * @browsercore/tls option surface that package documents as caller policy,
-     * validated + resolved ONCE at `createClient` (surface keys checked,
-     * anchors copied + frozen, runtime root store resolved when a verifying
-     * mode needs it) and threaded VERBATIM onto every https dial — DIRECT and
-     * PROXIED — the same way `trustAnchors` above is. Absent → the key is
-     * omitted from the `connectTls` options (never passed as `undefined`), so
-     * a policy-less pool keeps the options object it always handed over.
+     * validated + resolved ONCE at `createClient` (surface keys checked, an
+     * absent mode defaulted to `"chrome"`, anchors copied + frozen, runtime
+     * root store resolved when a verifying mode needs it) and threaded onto
+     * every https dial — DIRECT and PROXIED — the same way `trustAnchors`
+     * above is. The client always sets it: the resolution turns an absent mode
+     * into an explicit `"chrome"`.
      */
     tls?: TlsPolicy;
     /**
@@ -239,6 +239,22 @@ async function closePooled(pooled: PooledConnection): Promise<void> {
  */
 function retireUnpooled(pooled: PooledConnection): void {
     void closePooled(pooled).catch(() => {});
+}
+
+/**
+ * Run protocol establishment over an ALREADY-OPEN transport. When establishment
+ * fails, close the transport before propagating: a rejected handshake must not
+ * leave the peer holding a half-open socket. The request settles with the
+ * establishment error either way — the close only releases the dial, so it is
+ * fire-and-forget and its errors are ignored.
+ */
+async function establishOverTransport<T>(transport: Transport, establish: () => Promise<T>): Promise<T> {
+    try {
+        return await establish();
+    } catch (err) {
+        void transport.close().catch(() => {});
+        throw err;
+    }
 }
 
 /**
@@ -452,7 +468,7 @@ export function createPool(
                 // real path would apply; anything else propagates unchanged.
                 throw wrapProxyError(err);
             }
-            pooled = await establishHttp1OverTransport(transport, options.compression);
+            pooled = await establishOverTransport(transport, () => establishHttp1OverTransport(transport, options.compression));
         } else if (proxy === undefined) {
             // establishConnection applies the profile's HTTP/2 settings to the
             // connection when ALPN negotiates h2 — no separate step needed here.
@@ -471,23 +487,25 @@ export function createPool(
                 // No TLS adapter and no ALPN: h2 is TLS-only in practice, so
                 // a plaintext target has exactly one protocol to speak. Plain
                 // HTTP needs no crypto provider.
-                pooled = await establishHttp1OverTransport(transport, options.compression);
+                pooled = await establishOverTransport(transport, () => establishHttp1OverTransport(transport, options.compression));
             } else {
                 // crypto is required for the https path (TLS handshake +
                 // HTTP/2): throw a clear error if it is missing rather than
                 // failing later in the handshake with a confusing message.
-                if (options.crypto === undefined) {
+                const crypto = options.crypto;
+                if (crypto === undefined) {
                     throw new FetchError(
                         "createPool requires a crypto provider for the real-TCP path. " +
                             "Pass crypto via PoolOptions or provide a Platform.",
                     );
                 }
-                // trustAnchors (opt-in chain verification) and prefacePing
-                // (opt-in h2 preface PING) thread on BOTH https dial paths —
+                // Client-level trustAnchors and prefacePing (opt-in h2
+                // preface PING) thread on BOTH https dial paths —
                 // direct and proxied — so a proxied connection verifies the
                 // origin's chain exactly like a direct one (TLS ends at the
                 // origin) and pings like a direct one too.
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing, options.tls);
+                pooled = await establishOverTransport(transport, () =>
+                    establishConnection(transport, profile, url.host, options.events, crypto, options.compression, options.trustAnchors, options.prefacePing, options.tls));
             }
         } else {
             // openProxiedTransport throws a clear error when the net adapter
@@ -499,9 +517,10 @@ export function createPool(
                 // established first (proxy identity keys the pool entry as
                 // for https), then HTTP/1.1 runs in plaintext over the
                 // tunneled stream — TLS never applies to an http: origin.
-                pooled = await establishHttp1OverTransport(transport, options.compression);
+                pooled = await establishOverTransport(transport, () => establishHttp1OverTransport(transport, options.compression));
             } else {
-                if (options.crypto === undefined) {
+                const crypto = options.crypto;
+                if (crypto === undefined) {
                     throw new FetchError(
                         "createPool requires a crypto provider for the proxied path. " +
                             "Pass crypto via PoolOptions or provide a Platform.",
@@ -509,9 +528,10 @@ export function createPool(
                 }
                 // TLS terminates at the ORIGIN, not the proxy — serverName stays
                 // the origin host and the handshake runs over the tunneled stream.
-                // trustAnchors + prefacePing thread here too (see the direct
-                // path above).
-                pooled = await establishConnection(transport, profile, url.host, options.events, options.crypto, options.compression, options.trustAnchors, options.prefacePing, options.tls);
+                // Client-level anchors + prefacePing thread here too (see the
+                // direct path above).
+                pooled = await establishOverTransport(transport, () =>
+                    establishConnection(transport, profile, url.host, options.events, crypto, options.compression, options.trustAnchors, options.prefacePing, options.tls));
             }
         }
         storeEstablished(key, pooled, transport);

@@ -424,7 +424,7 @@ function makeH2Client(): { client: ReturnType<typeof createClient>; events: Retu
     events.on(REQUEST_RESEND_EVENT, (payload: unknown) => {
         resends.push(payload as RequestResendEvent);
     });
-    return { client: createClient({ events }), events, resends };
+    return { client: createClient({ events, tls: { certificateVerification: "none" } }), events, resends };
 }
 
 describe("stale connection resend — http/2 client level (scripted pool)", () => {

@@ -145,7 +145,7 @@ const profile: BrowserProfile = {
 describe("prefacePing — client option threading", () => {
     it("createClient threads the option value into the pool options verbatim", () => {
         stubPool();
-        const client = createClient({ events: stubEvents(), prefacePing: { idleMs: 4, hungMs: 9 } });
+        const client = createClient({ events: stubEvents(), prefacePing: { idleMs: 4, hungMs: 9 }, tls: { certificateVerification: "none" } });
         expect(createPoolMock).toHaveBeenCalledTimes(1);
         const poolOptions = createPoolMock.mock.calls[0]?.[0] as Http2Options;
         expect(poolOptions.prefacePing).toEqual({ idleMs: 4, hungMs: 9 });
@@ -154,7 +154,7 @@ describe("prefacePing — client option threading", () => {
 
     it("the option is ABSENT (not undefined) from the pool options by default — check off", () => {
         stubPool();
-        const client = createClient({ events: stubEvents() });
+        const client = createClient({ events: stubEvents(), tls: { certificateVerification: "none" } });
         const poolOptions = createPoolMock.mock.calls[0]?.[0] as Http2Options;
         expect("prefacePing" in poolOptions).toBe(false);
         return client.close();

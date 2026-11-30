@@ -286,8 +286,14 @@ async function waitFor(predicate: () => boolean, what: string): Promise<void> {
 }
 
 /** Client options wired to the fake Net/DNS fixture (no crypto — http: needs none). */
-function fixtureClientOptions(net: Net): { net: Net; dns: DnsResolver; events: ReturnType<typeof stubEvents>; compression: typeof compression } {
-    return { net, dns: fixtureDns, events: stubEvents(), compression };
+function fixtureClientOptions(net: Net): {
+    net: Net;
+    dns: DnsResolver;
+    events: ReturnType<typeof stubEvents>;
+    compression: typeof compression;
+    tls: { certificateVerification: "none" };
+} {
+    return { net, dns: fixtureDns, events: stubEvents(), compression, tls: { certificateVerification: "none" } };
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +396,13 @@ describe("fetch plain http:// — direct dial (#78)", () => {
                 }
             })();
         });
-        const options = { net, dns: fixtureDns, events: sharedEvents, compression };
+        const options = {
+            net,
+            dns: fixtureDns,
+            events: sharedEvents,
+            compression,
+            tls: { certificateVerification: "none" as const },
+        };
 
         const first = createClient(options);
         const firstResponse = await first.fetch("http://fixture.origin/first");

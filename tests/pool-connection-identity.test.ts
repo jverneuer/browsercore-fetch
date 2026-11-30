@@ -675,6 +675,7 @@ describe("client — failing request tears down its own connection only", () => 
         let dials = 0;
         const client = createClient({
             events: stubEvents(),
+            tls: { certificateVerification: "none" },
             transportFactory: () => {
                 const n = dials++;
                 const pair = H2FakeTransport.pair();

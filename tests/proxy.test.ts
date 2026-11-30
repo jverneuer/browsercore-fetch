@@ -687,6 +687,7 @@ function makeClient(clientDefaults?: { proxy?: ProxyConfig }): {
     const client = createClient({
         events: stubEvents(),
         transportFactory: factory,
+        tls: { certificateVerification: "none" },
         ...(clientDefaults?.proxy === undefined ? {} : { proxy: clientDefaults.proxy }),
     });
     return { client, dials };
@@ -754,6 +755,7 @@ describe("client — proxy option resolution", () => {
                 });
             },
             proxy: PROXY_A,
+            tls: { certificateVerification: "none" },
         });
         try {
             const failure = await rejectionOf(client.fetch("http://example.com/")) as FetchProxyError;

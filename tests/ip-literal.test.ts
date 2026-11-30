@@ -41,6 +41,13 @@ const leafPem = readFileSync(`${FIXTURES}leaf.pem`);
 const leafMappedKey = readFileSync(`${FIXTURES}leaf-mapped-key.pem`);
 const leafMappedPem = readFileSync(`${FIXTURES}leaf-mapped.pem`);
 
+/**
+ * The default-mode trust source for every client in this file: the committed
+ * fixture CA. HTTPS rows verify their chain against it; the plaintext rows
+ * never reach TLS, so the policy is inert there.
+ */
+const fixtureCaTls = { trustAnchors: [caDer] };
+
 /** A DNS resolver that records every call; real names resolve via node:dns. */
 function spyDns(): DnsResolver & { calls: string[] } {
     const calls: string[] = [];
@@ -125,7 +132,7 @@ afterAll(async () => {
 describe("IP-literal hosts end-to-end — local servers, real dial", () => {
     it("http://127.0.0.1 dials directly, Host header keeps the literal, no DNS", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         const r = await client.fetch(`http://127.0.0.1:${httpV4.port}/`);
         expect(r.status).toBe(200);
         const body = JSON.parse(new TextDecoder().decode(await r.body())) as { host: string };
@@ -136,7 +143,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("http://[::1] dials directly (brackets stripped on the wire dial), Host keeps them, no DNS", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         const r = await client.fetch(`http://[::1]:${httpV6.port}/`);
         expect(r.status).toBe(200);
         const body = JSON.parse(new TextDecoder().decode(await r.body())) as { host: string };
@@ -147,7 +154,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("https://127.0.0.1 verifies the IPv4 iPAddress SAN in the DEFAULT mode, no DNS", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         const r = await client.fetch(`https://127.0.0.1:${httpsV4.port}/`);
         expect(r.status).toBe(200);
         const body = JSON.parse(new TextDecoder().decode(await r.body())) as { host: string };
@@ -158,7 +165,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("https://[::1] verifies the IPv6 iPAddress SAN over h2 in the DEFAULT mode, no DNS", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         const r = await client.fetch(`https://[::1]:${httpsV6.port}/`);
         expect(r.status).toBe(200);
         expect(r.headers["content-type"]).toContain("application/json");
@@ -170,7 +177,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("the IPv4-mapped literal form verifies against the mapped 16-octet SAN in the default mode", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         // WHATWG canonicalization rewrites [::ffff:127.0.0.1] to [::ffff:7f00:1];
         // the fixture leaf carries the mapped SAN as 16 octets.
         const r = await client.fetch(`https://[::ffff:127.0.0.1]:${httpsV4.port}/`);
@@ -197,7 +204,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("WHATWG URL normalization lands before the dial: integer and hex IPv4 forms reach 127.0.0.1", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         for (const literal of [`http://2130706433:${httpV4.port}/`, `http://0x7f.1:${httpV4.port}/`, `http://[0:0:0:0:0:0:0:1]:${httpV6.port}/`]) {
             const r = await client.fetch(literal);
             expect(r.status, literal).toBe(200);
@@ -210,7 +217,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("a DNS-name control still resolves through the resolver", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         // localhost resolves via node:dns; the fixture leaf carries DNS:localhost.
         const r = await client.fetch(`http://localhost:${httpV4.port}/`);
         expect(r.status).toBe(200);
@@ -229,7 +236,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
         try {
             const redirectPort = (redirectServer.address() as { port: number }).port;
             const dns = spyDns();
-            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
             const r = await client.fetch(`http://127.0.0.1:${redirectPort}/`);
             expect(r.status).toBe(200);
             expect(r.url).toBe(`http://[::1]:${httpV6.port}/`);
@@ -244,7 +251,7 @@ describe("IP-literal hosts end-to-end — local servers, real dial", () => {
 
     it("a zone-id IPv6 literal is invalid input (WHATWG URL), not a dial target", async () => {
         const dns = spyDns();
-        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+        const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
         await expect(client.fetch(`http://[::1%25eth0]:${httpV6.port}/`)).rejects.toThrow(FetchError);
         expect(dns.calls).toEqual([]);
         await client.close();
@@ -277,7 +284,7 @@ describe("wire pins at the TLS server — SNI suppression and mapped-vs-v4 non-f
         try {
             const port = (server.address() as { port: number }).port;
             const dns = spyDns();
-            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
             // Two literal connections: the server must see NO name either time.
             const r1 = await client.fetch(`https://127.0.0.1:${port}/`);
             expect(r1.status).toBe(200);
@@ -307,7 +314,7 @@ describe("wire pins at the TLS server — SNI suppression and mapped-vs-v4 non-f
         try {
             const port = (server.address() as { port: number }).port;
             const dns = spyDns();
-            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression });
+            const client = createClient({ net: nodeNet, dns, events: stubEvents(), crypto: createNodeCryptoProvider(), compression, tls: fixtureCaTls });
             let failure: Error | undefined;
             try {
                 await client.fetch(`https://127.0.0.1:${port}/`);
