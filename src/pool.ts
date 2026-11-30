@@ -322,33 +322,33 @@ export function createPool(
         }
     }
 
-/**
- * Drop a dead pool entry: clear its idle timer, remove the entry, and close
- * the discarded protocol connection — guarded by identity so a late trigger
- * can never remove (or close) a NEWER entry re-established under the same
- * key. Two triggers: the transport `close` watcher (server-initiated close
- * while pooled) and the take path (entry found dead at getConnection time).
- * The guard covers the close too: the entry and its idle deadline belong to
- * the DISCARDED connection, so a stale trigger from a replaced connection is
- * a no-op — the replacement already retired the old connection when it
- * discarded it.
- *
- * The discarded connection is closed immediately (graceful, fire-and-forget):
- * dropping the entry alone only makes it unreachable from the pool, while the
- * event bus and any in-flight forwarders still pin it, so cleanup would
- * depend on the TLS layer noticing the transport death. Nothing here awaits
- * the close and its errors are ignored ({@link retireUnpooled}): the discard
- * has no caller awaiting a result, and a graceful close() blocks on in-flight
- * requests — which a dead transport settles on its own — so the pool must
- * never block on it.
- */
-function discardDeadEntry(key: PoolKey, pooled: PooledConnection): void {
-    if (pool.get(key) === pooled) {
-        clearIdleTimer(key);
-        pool.delete(key);
-        retireUnpooled(pooled);
+    /**
+     * Drop a dead pool entry: clear its idle timer, remove the entry, and close
+     * the discarded protocol connection — guarded by identity so a late trigger
+     * can never remove (or close) a NEWER entry re-established under the same
+     * key. Two triggers: the transport `close` watcher (server-initiated close
+     * while pooled) and the take path (entry found dead at getConnection time).
+     * The guard covers the close too: the entry and its idle deadline belong to
+     * the DISCARDED connection, so a stale trigger from a replaced connection is
+     * a no-op — the replacement already retired the old connection when it
+     * discarded it.
+     *
+     * The discarded connection is closed immediately (graceful, fire-and-forget):
+     * dropping the entry alone only makes it unreachable from the pool, while the
+     * event bus and any in-flight forwarders still pin it, so cleanup would
+     * depend on the TLS layer noticing the transport death. Nothing here awaits
+     * the close and its errors are ignored ({@link retireUnpooled}): the discard
+     * has no caller awaiting a result, and a graceful close() blocks on in-flight
+     * requests — which a dead transport settles on its own — so the pool must
+     * never block on it.
+     */
+    function discardDeadEntry(key: PoolKey, pooled: PooledConnection): void {
+        if (pool.get(key) === pooled) {
+            clearIdleTimer(key);
+            pool.delete(key);
+            retireUnpooled(pooled);
+        }
     }
-}
 
     /**
      * Evict an entry whose transport closed. This is the server-initiated

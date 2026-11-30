@@ -18,10 +18,12 @@
  *    other connection), and every server socket is then cut in a gate-chained
  *    cascade — slot k responds only after slot k-1's socket was closed, so
  *    every cut lands strictly between a response and the next request on
- *    that socket, and every cut-redialed entry exercises the pool's
- *    dead-entry discard on the next round. A server-side cut alone is not
- *    observable by a TLS connection, so the deliberate close is what makes
- *    the round deterministic on a cross-delivering stack: the close is
+ *    that socket. The cut's close event typically reaches the pool only
+ *    after the next round's take has already handed the cut socket out
+ *    looking open; the failed write then recovers through the teardown +
+ *    transparent-resend path on a fresh connection. A server-side cut alone
+ *    is not observable by a TLS connection, so the deliberate close is what
+ *    makes the round deterministic on a cross-delivering stack: the close is
  *    observed on the shared bus before any gate opens.
  *
  * Both scenarios are deterministic: no client-side timers, no sleeps; the
