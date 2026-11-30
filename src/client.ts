@@ -185,8 +185,10 @@ export interface FetchClientOptions {
      * verification over trust anchors — and fetch passes the mode EXPLICITLY to
      * the TLS layer, so its behaviour never depends on how tls resolves an
      * absent mode. Trust-anchor resolution, when a connection verifies:
-     * `tls.certificatePolicy.trustAnchors` > `tls.trustAnchors` > the
-     * client-level `trustAnchors` option > the runtime's own root store
+     * either `tls.certificatePolicy.trustAnchors` or `tls.trustAnchors` (the
+     * caller's explicit store — setting both is a conflict tls rejects with
+     * its typed `TlsOptionsError`), else the client-level `trustAnchors`
+     * option, else the runtime's own root store
      * (`platform.trust.rootStore`, resolved lazily, at most once per client)
      * — so the default (and an explicit `"chrome"`) works out of the box
      * against Node's bundled Mozilla store. Threading anchors through both
@@ -441,11 +443,13 @@ interface ResolvedTlsPolicy {
  * `clientAnchors` is the ALREADY-resolved client-level `trustAnchors`
  * option. It does NOT conflict with `tls.trustAnchors`: both map onto the
  * same `connectTls` key, and the anchor-source order (highest wins) is
- * `tls.certificatePolicy.trustAnchors` > `tls.trustAnchors` > the
- * client-level `trustAnchors` option > `platform.trust.rootStore()` —
- * threading anchors through both fetch-owned keys resolves to the more
- * specific one, and `createClient` threads the client-level option only when
- * the whole tls surface carries no anchors of its own.
+ * `tls.certificatePolicy.trustAnchors` / `tls.trustAnchors` (the caller's
+ * explicit store — setting both is a conflict tls rejects with its typed
+ * `TlsOptionsError`) > the client-level `trustAnchors` option >
+ * `platform.trust.rootStore()` — threading anchors through both fetch-owned
+ * keys resolves to the more specific one, and `createClient` threads the
+ * client-level option only when the whole tls surface carries no anchors of
+ * its own.
  */
 function resolveTlsPolicy(
     tls: TlsPolicy | null | undefined,

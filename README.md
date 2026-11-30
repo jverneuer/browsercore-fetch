@@ -275,9 +275,10 @@ certificate-validation notes of the @browsercore/tls README; the one
 limitation stable across this whole stack is that there is NO revocation
 checking (no CRL, no OCSP) anywhere.
 
-- **Where anchors come from.** In order:
-  `tls.certificatePolicy.trustAnchors` > `tls.trustAnchors` > the client-level
-  `FetchClientOptions.trustAnchors` option > the runtime root store
+- **Where anchors come from.** Either `tls.certificatePolicy.trustAnchors` or
+  `tls.trustAnchors` (the caller's explicit store — setting both is a conflict
+  tls rejects with its typed `TlsOptionsError`), else the client-level
+  `FetchClientOptions.trustAnchors` option, else the runtime root store
   `platform.trust.rootStore()`. The store is read lazily — only for a
   verifying mode with no anchors anywhere — and at most once per client.
 - **No anchor source anywhere** raises `FetchConfigError` at `createClient`,
@@ -286,7 +287,8 @@ checking (no CRL, no OCSP) anywhere.
 - **Modes.** `"chrome"` (the default) pins Chrome's policy over the anchors.
   `"custom"` is the caller's own PKI: the same engine with every sub-policy
   overridable through `certificatePolicy`. `"none"` skips every certificate
-  check.
+  check, so it carries no sub-policy: a non-empty `certificatePolicy` beside
+  it is forwarded to tls and rejected there with its typed `TlsOptionsError`.
 - **Ways to accept an untrusted chain.** Pass the issuing CA as anchors (the
   client-level `trustAnchors` option or `tls.trustAnchors`); or use
   `certificateVerification: "custom"` with the leniency flags tls documents

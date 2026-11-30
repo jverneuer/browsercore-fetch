@@ -3,11 +3,12 @@
  *
  * The DEFAULT (an absent `certificateVerification`) resolves to `"chrome"`:
  * every https connection verifies its chain against anchors resolved from
- * `tls.certificatePolicy.trustAnchors` > `tls.trustAnchors` > the client-level
- * `trustAnchors` option > `platform.trust.rootStore()`. These rows pin that
- * contract end to end against real loopback servers with the committed
- * fixtures: the ip-literal CA + its leaf (a chain that verifies) and a
- * self-signed leaf (a chain that cannot).
+ * either `tls.certificatePolicy.trustAnchors` or `tls.trustAnchors` (setting
+ * both is a conflict tls rejects with its typed `TlsOptionsError`), else the
+ * client-level `trustAnchors` option, else `platform.trust.rootStore()`. These
+ * rows pin that contract end to end against real loopback servers with the
+ * committed fixtures: the ip-literal CA + its leaf (a chain that verifies) and
+ * a self-signed leaf (a chain that cannot).
  *
  * The last row pins the failure PATH: a typed `TlsOptionsError` raised by the
  * TLS layer during connection establishment must reject the pending request
@@ -23,7 +24,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { connect as netConnect, createServer as createNetServer, type Server as NetServer, type Socket as NetSocket } from "node:net";
 import type { DnsResolver, IPAddress, Net, Socket } from "@browsercore/contracts";
 import { TlsCertificateError, TlsOptionsError } from "@browsercore/tls";
-import { createClient, FetchConfigError, FetchError } from "../src/index.js";
+import { createClient, FetchConfigError, FetchError, type TlsPolicy } from "../src/index.js";
 import { createNodeCryptoProvider } from "./helpers/node-crypto.js";
 import { compression } from "./helpers/test-compression.js";
 import { ManualClock } from "./helpers/manual-clock.js";
@@ -146,6 +147,144 @@ describe("default certificate verification", () => {
             expect(response.status).toBe(200);
         } finally {
             await client.close();
+        }
+    });
+
+    it('certificateVerification "none" with a non-empty certificatePolicy is forwarded verbatim and rejected by tls', async () => {
+        // Record the CLIENT-side socket the dial opens: the pool closes that
+        // exact object when establishment fails, so its state is directly
+        // observable without waiting for the server's accept event.
+        const sockets: NetSocket[] = [];
+        const recordingNet: Net = {
+            connect(options): Socket {
+                const socket = netConnect({
+                    host: options.host,
+                    port: options.port,
+                    noDelay: options.noDelay,
+                    localAddress: options.localAddress,
+                    family: options.family,
+                });
+                sockets.push(socket);
+                return socket as unknown as Socket;
+            },
+        };
+        const server: NetServer = createNetServer(() => {});
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = (server.address() as { port: number }).port;
+        const clock = new ManualClock();
+        // fetch threads the policy verbatim; "none" skips every check, so the
+        // TLS layer rejects the contradiction at connectTls entry — during
+        // connection establishment, never as a timeout.
+        const client = createClient({
+            net: recordingNet,
+            dns: loopbackDns,
+            events: stubEvents(),
+            crypto: createNodeCryptoProvider(),
+            compression,
+            clock,
+            tls: {
+                certificateVerification: "none",
+                certificatePolicy: { allowSelfSigned: true },
+            },
+        });
+        try {
+            let failure: Error | undefined;
+            try {
+                await client.fetch(`https://127.0.0.1:${port}/`);
+            } catch (err) {
+                failure = err as Error;
+            }
+            expect(failure).toBeInstanceOf(FetchError);
+            expect((failure as FetchError).cause).toBeInstanceOf(TlsOptionsError);
+            // Prompt: the rejection came from the handshake, not the timeout —
+            // no virtual time elapsed on the injected Clock.
+            expect(clock.monotonic()).toBe(0);
+            // The dialed socket was closed, not left half-open for the peer.
+            expect(sockets).toHaveLength(1);
+            expect(sockets[0]?.writableEnded).toBe(true);
+        } finally {
+            await client.close();
+            for (const socket of sockets) {
+                socket.destroy();
+            }
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    it("an out-of-union certificateVerification value is forwarded verbatim and rejected by tls", async () => {
+        // A JS caller can pass any string; the union is compile-time only.
+        const smuggledMode: string = "yolo";
+        // Record the CLIENT-side socket the dial opens: the pool closes that
+        // exact object when establishment fails, so its state is directly
+        // observable without waiting for the server's accept event.
+        const sockets: NetSocket[] = [];
+        const recordingNet: Net = {
+            connect(options): Socket {
+                const socket = netConnect({
+                    host: options.host,
+                    port: options.port,
+                    noDelay: options.noDelay,
+                    localAddress: options.localAddress,
+                    family: options.family,
+                });
+                sockets.push(socket);
+                return socket as unknown as Socket;
+            },
+        };
+        // The accepted (server) side is torn down too, so the loopback
+        // server's close() never waits on a connection the client dropped.
+        const accepted: NetSocket[] = [];
+        const server: NetServer = createNetServer((socket) => {
+            accepted.push(socket);
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = (server.address() as { port: number }).port;
+        const clock = new ManualClock();
+        // The smuggled mode needs no anchor source; fetch forwards it with the
+        // rest of the policy surface verbatim and tls rejects it at connectTls
+        // entry, before writing any TLS byte. Both shapes are pinned: the mode
+        // alone, and the mode beside an empty sub-policy plus anchors.
+        const attempt = async (tls: TlsPolicy): Promise<void> => {
+            const client = createClient({
+                net: recordingNet,
+                dns: loopbackDns,
+                events: stubEvents(),
+                crypto: createNodeCryptoProvider(),
+                compression,
+                clock,
+                tls,
+            });
+            try {
+                let failure: Error | undefined;
+                try {
+                    await client.fetch(`https://127.0.0.1:${port}/`);
+                } catch (err) {
+                    failure = err as Error;
+                }
+                expect(failure).toBeInstanceOf(FetchError);
+                expect((failure as FetchError).cause).toBeInstanceOf(TlsOptionsError);
+                // Prompt: the rejection came from the handshake, not the
+                // timeout — no virtual time elapsed on the injected Clock.
+                expect(clock.monotonic()).toBe(0);
+            } finally {
+                await client.close();
+            }
+        };
+        const smuggled = smuggledMode as Exclude<TlsPolicy["certificateVerification"], undefined>;
+        try {
+            await attempt({ certificateVerification: smuggled });
+            await attempt({ certificateVerification: smuggled, trustAnchors: [caDer], certificatePolicy: {} });
+            // Every dialed socket was closed, not left half-open for the peer.
+            expect(sockets).toHaveLength(2);
+            expect(sockets.every((socket) => socket.writableEnded)).toBe(true);
+        } finally {
+            for (const socket of sockets) {
+                socket.destroy();
+            }
+            for (const socket of accepted) {
+                socket.destroy();
+            }
+            await new Promise<void>((resolve) => server.close(() => resolve()));
         }
     });
 
