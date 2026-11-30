@@ -90,5 +90,10 @@ export function createTestPlatform(): Platform {
         events,
         telemetry,
         time,
+        // A stand-in runtime root store: the default Chrome-style verification
+        // resolves it when neither the client nor the tls option supplies
+        // anchors. Consumers on the transportFactory seam never parse these
+        // bytes; real-TLS tests inject their own fixtures.
+        trust: { rootStore: () => [new Uint8Array([0x30, 0x82, 0x01, 0x0a])] },
     };
 }

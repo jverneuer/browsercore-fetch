@@ -319,7 +319,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             headers: { "content-encoding": "gzip" },
             body: encodedBody("seam gzip payload", "gzip"),
         }));
-        const client = createClient({ transportFactory: factory, compression, events });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, compression, events });
         try {
             const response = await client.fetch("http://example.com/gz");
             expect(response.status).toBe(200);
@@ -336,7 +336,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             headers: { "content-encoding": "deflate" },
             body: encodedBody("seam deflate payload", "deflate"),
         }));
-        const client = createClient({ transportFactory: factory, compression, events });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, compression, events });
         try {
             const response = await client.fetch("http://example.com/df");
             expect(await response.text()).toBe("seam deflate payload");
@@ -352,7 +352,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             headers: { "content-encoding": "br" },
             body: encodedBody("seam brotli payload", "br"),
         }));
-        const client = createClient({ transportFactory: factory, compression, events });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, compression, events });
         try {
             const response = await client.fetch("http://example.com/br");
             expect(await response.text()).toBe("seam brotli payload");
@@ -370,7 +370,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             headers: { "content-encoding": "gzip" },
             body: encodedBody("platform-resolved payload", "gzip"),
         }));
-        const client = createClient({ transportFactory: factory, platform: createTestPlatform() });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, platform: createTestPlatform() });
         try {
             const response = await client.fetch("http://example.com/platform");
             expect(await response.text()).toBe("platform-resolved payload");
@@ -390,7 +390,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             headers: { "content-encoding": "gzip" },
             body: encodedBody("never decoded", "gzip"),
         }));
-        const client = createClient({ transportFactory: factory, events });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, events });
         let caught: unknown;
         try {
             await client.fetch("http://example.com/no-provider");
@@ -414,7 +414,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             status: 200,
             body: new TextEncoder().encode("plain identity body"),
         }));
-        const client = createClient({ transportFactory: factory, compression, events });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, compression, events });
         try {
             const response = await client.fetch("http://example.com/identity");
             expect(response.headers["content-encoding"]).toBeUndefined();
@@ -434,7 +434,7 @@ describe("fetch over the transport seam — content-encoding (#76)", () => {
             headers: { "content-encoding": "gzip" },
             body: encodedBody("reused seam payload", "gzip"),
         }));
-        const client = createClient({ transportFactory: factory, compression, events });
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, compression, events });
         try {
             const first = await client.fetch("http://example.com/reuse");
             expect(await first.text()).toBe("reused seam payload");

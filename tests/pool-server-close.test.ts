@@ -422,6 +422,7 @@ function makeClient(handler: (req: FakeRequest) => FakeResponse | undefined): {
     const clientTransports: PairedTransport[] = [];
     const client = createClient({
         events,
+        tls: { certificateVerification: "none" },
         transportFactory: (host: string, port: number): Transport => {
             dials.push({ host, port });
             const pair = PairedTransport.pair();

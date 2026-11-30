@@ -198,12 +198,15 @@ function createSharedBusPlatform(): SharedBusPlatform {
 }
 
 function createClientOn(platform: SharedBusPlatform): FetchClient {
+    // These rows exercise connection disposal, not certificate verification:
+    // the fixture leaf is presented by real servers but never anchored.
     return createClient({
         net: nodeNet,
         dns: loopbackDns,
         events: platform.events,
         crypto: createNodeCryptoProvider(),
         compression,
+        tls: { certificateVerification: "none" },
     });
 }
 

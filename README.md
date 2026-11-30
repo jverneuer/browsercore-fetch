@@ -261,25 +261,40 @@ const r = await client.fetch("https://example.com", {
 });
 ```
 
-### Certificate verification (opt-in trust anchors)
+### Certificate verification (Chrome-style by default)
 
-`FetchClientOptions.trustAnchors` opts in to certificate chain verification
-with raw DER-encoded trust-anchor (root) certificates. When present and
-non-empty, EVERY TLS connection the client makes — direct or proxied (TLS
-always terminates at the origin, never at the proxy) — is verified against
-those anchors IN ADDITION to the hostname check.
+Every TLS connection the client makes — direct or proxied (TLS always
+terminates at the origin, never at the proxy) — builds the server's certificate
+chain to trust anchors and validates it according to the @browsercore/tls
+certificate-validation rules, in addition to the hostname check. The DEFAULT
+mode is `"chrome"` (Chrome 140's policy): an absent
+`tls.certificateVerification` resolves to it, and fetch passes the mode
+explicitly so its behaviour does not depend on how tls resolves an absent
+mode. The exact checks and their current limitations live in the
+certificate-validation notes of the @browsercore/tls README; the one
+limitation stable across this whole stack is that there is NO revocation
+checking (no CRL, no OCSP) anywhere.
 
-- **Without `trustAnchors`, no certificate-path validation runs.** Absent or
-  empty → the connection verifies the hostname and runs the
-  signature-algorithm sweep, and builds no certificate path — the default
-  (path validation on by default would break consumers behind TLS-inspecting
-  proxies or talking to private CAs).
-- **With `trustAnchors`, the server's chain is built to one of the anchors
-  and validated according to the @browsercore/tls certificate-validation
-  rules** — see the certificate-validation notes in the README of
-  @browsercore/tls for the exact checks and their current limitations. The
-  one limitation stable across this whole stack: there is NO revocation
-  checking (no CRL, no OCSP) anywhere.
+- **Where anchors come from.** Either `tls.certificatePolicy.trustAnchors` or
+  `tls.trustAnchors` (the caller's explicit store — setting both is a conflict
+  tls rejects with its typed `TlsOptionsError`), else the client-level
+  `FetchClientOptions.trustAnchors` option, else the runtime root store
+  `platform.trust.rootStore()`. The store is read lazily — only for a
+  verifying mode with no anchors anywhere — and at most once per client.
+- **No anchor source anywhere** raises `FetchConfigError` at `createClient`,
+  before any I/O. A throwing or empty `rootStore()` raises the same typed
+  error there.
+- **Modes.** `"chrome"` (the default) pins Chrome's policy over the anchors.
+  `"custom"` is the caller's own PKI: the same engine with every sub-policy
+  overridable through `certificatePolicy`. `"none"` skips every certificate
+  check, so it carries no sub-policy: a non-empty `certificatePolicy` beside
+  it is forwarded to tls and rejected there with its typed `TlsOptionsError`.
+- **Ways to accept an untrusted chain.** Pass the issuing CA as anchors (the
+  client-level `trustAnchors` option or `tls.trustAnchors`); or use
+  `certificateVerification: "custom"` with the leniency flags tls documents
+  (`allowUntrustedRoot`, `allowSelfSigned`, `validityToleranceSeconds`, ...)
+  for a private PKI; or set `certificateVerification: "none"` when
+  verification is not wanted at all.
 - **Anchors are copied + frozen at `createClient`**: mutating the caller's
   array or buffers afterwards never changes what later connections verify.
 - **Validation is eager**: each entry must be a non-empty byte view (a
@@ -304,7 +319,7 @@ const client = createClient({
 });
 ```
 
-### TLS policy pass-through (`tls`)
+### TLS policy (`tls`)
 
 `FetchClientOptions.tls` carries the certificate-verification POLICY of
 `@browsercore/tls` onto every TLS connection the client dials — direct and
@@ -312,10 +327,12 @@ proxied (TLS always terminates at the origin, never at the proxy) — with
 `TlsPolicy` being exactly the slice of tls's `TlsOptions` that package
 documents as caller policy: `certificateVerification`
 (`"none"` / `"chrome"` / `"custom"`), the `certificatePolicy` sub-policy of
-the `"chrome"`/`"custom"` modes, and the raw-DER `trustAnchors` field. The
-object is threaded VERBATIM into the `connectTls` options: fetch adds no
-policy of its own, and every default on the surface is tls's default — the
-README of @browsercore/tls ("Certificate verification modes") owns the
+the `"custom"` mode, and the raw-DER `trustAnchors` field. Fetch resolves the
+object ONCE at `createClient` — an absent mode becomes an explicit
+`"chrome"`, anchors are validated + copied + frozen, and a verifying mode
+with no anchor source anywhere falls back to the runtime root store or raises
+`FetchConfigError` — then threads the resolved policy onto every handshake.
+The README of @browsercore/tls ("Certificate verification modes") owns the
 per-mode semantics and the sub-policy flags.
 
 ```ts
@@ -325,14 +342,14 @@ const client = createClient({
 });
 ```
 
-- **Anchor resolution order.** When a verifying mode is requested, the
-  anchors are, in order: `tls.trustAnchors` / `tls.certificatePolicy.trustAnchors`
-  (the caller's explicit store), then the client-level `trustAnchors` option,
-  then the runtime's own root store `platform.trust.rootStore()` — resolved
+- **Anchor resolution order.** When a connection verifies, the anchors are, in
+  order: `tls.certificatePolicy.trustAnchors` / `tls.trustAnchors` (the
+  caller's explicit store), then the client-level `trustAnchors` option, then
+  the runtime's own root store `platform.trust.rootStore()` — resolved
   lazily (only when a mode actually needs it), at most once per client, and
-  validated + copied + frozen exactly like the `trustAnchors` option.
-  `certificateVerification: "chrome"` therefore works out of the box against
-  the runtime's bundled root store.
+  validated + copied + frozen exactly like the `trustAnchors` option. The
+  default and an explicit `"chrome"` therefore both work out of the box
+  against the runtime's bundled root store.
 - **Every anchor source is validated eagerly**: each entry must be a non-empty
   byte view of raw DER bytes; violations raise `FetchConfigError` at
   `createClient`, never a per-connection error. An explicitly EMPTY
@@ -344,18 +361,13 @@ const client = createClient({
   `connectTls` field) are not an error either: the order above holds and the
   more specific surface wins. A `null` `tls` or a `null`
   `tls.certificatePolicy` (a JS caller) behaves exactly like an absent option.
-- **Where fetch stops.** Fetch adds no policy of its own. The DEFAULT is
-  tls's default, and it says so plainly: with no `tls` option (and no
-  `trustAnchors`) a connection verifies the hostname and runs the
-  signature-algorithm sweep, and builds no certificate path — no path
-  validation — unless anchors or a verification mode say otherwise. The
-  default lives in tls; fetch threads the option without adding an opinion.
-  Conflicting combinations WITHIN the tls surface (e.g. `tls.trustAnchors`
+- **Conflicting combinations WITHIN the tls surface** (e.g. `tls.trustAnchors`
   together with `tls.certificatePolicy.trustAnchors`) are threaded verbatim
   and rejected by tls itself with its typed option error before any I/O.
-- **Verifying modes need an anchor source**: `"chrome"`/`"custom"` with no
-  explicit anchors and no `platform.trust.rootStore` capability (or an empty
-  runtime store) raise `FetchConfigError` at `createClient` — before any I/O.
+- **Verifying modes need an anchor source**: `"chrome"`/`"custom"` (explicit or
+  the default) with no explicit anchors and no `platform.trust.rootStore`
+  capability (or an empty runtime store) raise `FetchConfigError` at
+  `createClient` — before any I/O.
 - **`"none"` refuses anchors**: `certificateVerification: "none"` skips every
   certificate check, so carrying anchors beside it — through
   `tls.trustAnchors` or the client-level `trustAnchors` option — raises

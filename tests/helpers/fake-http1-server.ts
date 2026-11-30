@@ -387,6 +387,9 @@ export function makeHttp1Harness(handler: FakeHandler, clientOptions?: FetchClie
     const servers: FakeHttp1Server[] = [];
     const client = createClient({
         events,
+        // The harness speaks plaintext HTTP over the transportFactory seam;
+        // certificate verification is out of scope for every consumer.
+        tls: { certificateVerification: "none" },
         ...clientOptions,
         transportFactory: (host: string, port: number): Transport => {
             dials.push({ host, port });

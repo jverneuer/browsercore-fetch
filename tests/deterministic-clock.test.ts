@@ -205,6 +205,8 @@ describe("clock resolution — options.clock ?? platform.time ?? systemClock", (
             // each independently optional, and the transportFactory seam
             // bypasses everything the request path would otherwise need.
             platform: { time: platformClock },
+            // The request path is the seam (plaintext http); verification is out of scope.
+            tls: { certificateVerification: "none" },
             transportFactory: () => new HangingTransport(),
             timeoutMs: 400,
             idleTimeoutMs: 0,
@@ -232,6 +234,8 @@ describe("clock resolution — options.clock ?? platform.time ?? systemClock", (
             events: stubEvents(),
             clock: optionClock,
             platform: { time: platformClock },
+            // The request path is the seam (plaintext http); verification is out of scope.
+            tls: { certificateVerification: "none" },
             transportFactory: () => new HangingTransport(),
             timeoutMs: 400,
             idleTimeoutMs: 0,
@@ -259,6 +263,8 @@ describe("whole-request timeout on an injected Clock", () => {
         const client = createClient({
             events: stubEvents(),
             clock,
+            // The request path is the seam (plaintext http); verification is out of scope.
+            tls: { certificateVerification: "none" },
             transportFactory: () => new HangingTransport(),
             timeoutMs: 500,
             // Disable pool idle eviction so the request budget is the ONLY
