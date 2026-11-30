@@ -29,7 +29,7 @@ body:
     id: profile
     attributes:
       label: Browser profile (if relevant)
-      description: e.g. "chrome-131", or "not profile-related".
+      description: e.g. "chrome-140", or "not profile-related".
   - type: textarea
     id: repro
     attributes:
