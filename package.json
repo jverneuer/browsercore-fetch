@@ -52,9 +52,9 @@
     "dependencies": {
         "@browsercore/compression": "0.2.3",
         "@browsercore/contracts": "^0.2.11",
-        "@browsercore/cookies": "0.2.3",
+        "@browsercore/cookies": "0.2.4",
         "@browsercore/crypto": "0.2.9",
-        "@browsercore/http1": "0.2.10",
+        "@browsercore/http1": "0.2.11",
         "@browsercore/http2": "^0.2.20",
         "@browsercore/profiles": "^0.2.8",
         "@browsercore/proxy": "^0.1.5",
