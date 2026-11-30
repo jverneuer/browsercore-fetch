@@ -134,10 +134,12 @@ try {
 Connections are pooled per origin (host:port) and reused across requests. A
 connection unused for `idleTimeoutMs` (default 30 000, `0` disables) is closed
 and evicted. Connections the SERVER closes while pooled (LB idle timeouts,
-GOAWAY, FINs) are evicted the moment the transport reports the close; a request
-that would otherwise take an already-dead connection redials transparently
-within the same request. Client-initiated closes (`client.close()`) and idle
-eviction are unaffected.
+GOAWAY, FINs) are evicted the moment the transport reports the close, and the
+evicted connection is closed with them — dropping the entry alone would leave
+the connection pinned by the event bus even though the pool can no longer
+reach it. A request that would otherwise take an already-dead connection
+redials transparently within the same request. Client-initiated closes
+(`client.close()`) and idle eviction are unaffected.
 
 Timeout and abort handling acts on the connection the failing request actually
 used, never on the pool key: a request that force-closes its connection cannot
