@@ -28,23 +28,23 @@ packages sit above this one.
 An IP-literal URL (`http://127.0.0.1:8080/`, `https://[::1]:8443/`) is
 dialled like Chrome dials it:
 
-- **No DNS — in BOTH connect strategies** (`"chrome"` — the default — and
+- **No DNS in both connect strategies** (`"chrome"` (the default) and
   the opt-in `"happy-eyeballs-v3"`; the guarantee lives in
   `@browsercore/transport`, so every strategy inherits it). The WHATWG URL
   parser's hostname (bracketed IPv6 forms keep their brackets) reaches the
-  dial layer, which recognizes the literal and connects directly — the
+  dial layer, which recognizes the literal and connects directly. The
   injected resolver is never consulted, at any point in the connection's
   lifetime (no alternate-family lookup on the slow mark either). IPv4
   dotted-quad, bare and bracketed IPv6, and the IPv4-mapped textual form all
   dial by literal; anything else resolves through `platform.network.dns` as
   before. (The URL parser itself has already normalized the exotic IPv4
-  spellings — `http://0x7f.1/`, `http://2130706433/` — to dotted decimal,
+  spellings, `http://0x7f.1/` and `http://2130706433/`, to dotted decimal,
   and rejects IPv6 zone ids.)
 - **Host / `:authority` keep the brackets** (`[::1]:8443`; a default-port
   URL sends `Host: [::1]`).
 - **Certificate identity:** the leaf's `iPAddress` SAN entries are matched
   byte-exactly for an IP-literal host in every verifying mode (the default
-  hostname check included — see `@browsercore/tls`), per family — IPv4
+  hostname check included; see `@browsercore/tls`), per family: IPv4
   against 4 octets, IPv6 against 16, and the IPv4-mapped textual form is a
   16-octet comparison that never folds to 4; the CommonName and wildcards
   never match an IP.
@@ -135,7 +135,7 @@ Connections are pooled per origin (host:port) and reused across requests. A
 connection unused for `idleTimeoutMs` (default 30 000, `0` disables) is closed
 and evicted. Connections the SERVER closes while pooled (LB idle timeouts,
 GOAWAY, FINs) are evicted the moment the transport reports the close, and the
-evicted connection is closed with them — dropping the entry alone would leave
+evicted connection is closed with them. Dropping the entry alone would leave
 the connection pinned by the event bus even though the pool can no longer
 reach it. A request that would otherwise take an already-dead connection
 redials transparently within the same request. Client-initiated closes
@@ -151,7 +151,7 @@ being pooled and is closed when the caller returns it).
 
 A request that fails on a REUSED keep-alive connection before ANY response
 headers is transparently resent on a fresh connection, with byte-identical
-bytes. This is the browser's specified behaviour — Chromium 140.0.7339.100,
+bytes. This is the browser's specified behaviour. Chromium 140.0.7339.100,
 `net/http/http_network_transaction.cc`:
 
 ```cpp
@@ -168,9 +168,9 @@ bool HttpNetworkTransaction::ShouldResendRequest() const {
 The rule, in plain words:
 
 - **When**: the request ran on a pooled connection the pool had handed out
-  before (a "reused" connection — the pool reports this per take, mirroring
-  Chromium's `IsConnectionReused()`), nothing was received — no final response
-  headers AND no informational 1xx — and the failure is a connection failure:
+  before (a "reused" connection: the pool reports this per take, mirroring
+  Chromium's `IsConnectionReused()`), nothing was received (no final response
+  headers and no informational 1xx), and the failure is a connection failure:
   HTTP/1.1's `ConnectionClosedError` (transport closed with no or partial
   headers, write on a dead connection, request refused on an already-closed
   connection), or on HTTP/2 a graceful GOAWAY (`NO_ERROR`), RST_STREAM with
@@ -178,14 +178,14 @@ The rule, in plain words:
   death. "Nothing received" is observed per protocol through a hook: HTTP/1.1's
   `onInformationalResponse` fires for each interim 1xx (a `100 Continue` or
   `103 Early Hints`) drained before the final response, HTTP/2's
-  `onResponseHeaders` fires when a response HEADERS block is decoded — and
+  `onResponseHeaders` fires when a response HEADERS block is decoded, and
   after either has fired, Chromium's `HasReceivedResponse()` is true (a 1xx
   resets `response_.headers` non-null, http_network_transaction.cc ≈1676), so
   a death after it SURFACES instead of resending.
 - **Any method**: POST/PUT/DELETE resend exactly like GET (Chromium's
   `ResetConnectionAndRequestForResend` rebuilds the request from the same data
-  without re-evaluating cookies). The wire request is built once per request —
-  headers including the Cookie header and body bytes — and the SAME bytes are
+  without re-evaluating cookies). The wire request is built once per request,
+  headers including the Cookie header and body bytes, and the SAME bytes are
   sent on the fresh connection. Set-Cookie is handled only on the response
   that is finally returned. A failure on a FRESH connection, or after response
   headers (HTTP/1.1's `ResponseTruncatedError`), always surfaces.
@@ -194,7 +194,7 @@ The rule, in plain words:
   `kMaxRetryAttemptsOnConnectionErrors`; in practice self-limiting, because a
   resent request lands on a fresh connection, which is never "reused"). The
   HTTP/2 refused-stream class (graceful GOAWAY, `REFUSED_STREAM`, ping
-  failure — Chromium's `ERR_HTTP2_SERVER_REFUSED_STREAM` /
+  failure (Chromium's `ERR_HTTP2_SERVER_REFUSED_STREAM` /
   `ERR_HTTP2_PING_FAILED`, retried with NO reuse precondition) caps at
   `MAX_RESENDS_REFUSED_STREAM = 2` (Chromium's `kMaxRetryAttempts`). Non-graceful
   GOAWAY (any other code), `RST_STREAM` with any other code, frame/HPACK
@@ -206,12 +206,12 @@ The rule, in plain words:
   408").
 - **Timeout is per attempt**: `timeoutMs` applies to each attempt; a resent
   request gets a fresh full window. The abort signal is honoured between
-  attempts — an aborted request is never resent. An aborted request rejects
+  attempts; an aborted request is never resent. An aborted request rejects
   with a `FetchError` carrying `kind: "AbortError"` (the class itself is
   internal; match on `kind`).
 - **Redirects are unaffected**: the resend happens inside the per-hop
   dispatch, before redirect handling sees anything.
-- **Opt-out**: `retryOnStaleConnection: false` — on the client
+- **Opt-out**: `retryOnStaleConnection: false`, on the client
   (`FetchClientOptions`) or per request (`FetchOptions`, request wins when
   present). `false` disables resending: every failure surfaces, one dial per
   request.
@@ -219,7 +219,7 @@ The rule, in plain words:
   `requestResend` event on the injected EventProvider
   (`RequestResendEvent`: attempt number, budget class, reason, protocol,
   whether the connection was reused, whether response headers had started,
-  method, host, path, and the error's kind/name chain). Fetch has no logger —
+  method, host, path, and the error's kind/name chain). Fetch has no logger;
   there is no console output anywhere.
 
 ### HTTP/1.1 over TLS
@@ -227,7 +227,7 @@ The rule, in plain words:
 Both ALPN outcomes on an `https:` origin are fully supported. The TLS
 connection is adapted to the `Transport` surface by an adapter that delivers
 every decrypted record exactly once, in order, through whichever consumption
-path the protocol layer uses: HTTP/1.1 (push-driven — it listens for `data`
+path the protocol layer uses: HTTP/1.1 (push-driven, it listens for `data`
 events) receives records through the adapter's pump; HTTP/2 (pull-driven)
 continues to read records on demand.
 
@@ -263,8 +263,8 @@ const r = await client.fetch("https://example.com", {
 
 ### Certificate verification (Chrome-style by default)
 
-Every TLS connection the client makes — direct or proxied (TLS always
-terminates at the origin, never at the proxy) — builds the server's certificate
+Every TLS connection the client makes, direct or proxied (TLS always
+terminates at the origin, never at the proxy), builds the server's certificate
 chain to trust anchors and validates it according to the @browsercore/tls
 certificate-validation rules, in addition to the hostname check. The DEFAULT
 mode is `"chrome"` (Chrome 140's policy): an absent
@@ -276,11 +276,11 @@ limitation stable across this whole stack is that there is NO revocation
 checking (no CRL, no OCSP) anywhere.
 
 - **Where anchors come from.** Either `tls.certificatePolicy.trustAnchors` or
-  `tls.trustAnchors` (the caller's explicit store — setting both is a conflict
+  `tls.trustAnchors` (the caller's explicit store; setting both is a conflict
   tls rejects with its typed `TlsOptionsError`), else the client-level
   `FetchClientOptions.trustAnchors` option, else the runtime root store
-  `platform.trust.rootStore()`. The store is read lazily — only for a
-  verifying mode with no anchors anywhere — and at most once per client.
+  `platform.trust.rootStore()`. The store is read lazily, only for a
+  verifying mode with no anchors anywhere, and at most once per client.
 - **No anchor source anywhere** raises `FetchConfigError` at `createClient`,
   before any I/O. A throwing or empty `rootStore()` raises the same typed
   error there.
@@ -304,7 +304,7 @@ checking (no CRL, no OCSP) anywhere.
 - **Failure surfacing**: a failed verification raises the existing
   `FetchError` with the underlying TLS error intact on `cause`.
 - **Client-level only**: a per-request override would need its own
-  connection-pool key, so there is deliberately no per-request option —
+  connection-pool key, so there is deliberately no per-request option;
   create a second client instead.
 
 Obtain raw DER roots from a PEM with the tls package's `pemToDer`:
@@ -322,16 +322,16 @@ const client = createClient({
 ### TLS policy (`tls`)
 
 `FetchClientOptions.tls` carries the certificate-verification POLICY of
-`@browsercore/tls` onto every TLS connection the client dials — direct and
-proxied (TLS always terminates at the origin, never at the proxy) — with
+`@browsercore/tls` onto every TLS connection the client dials, direct and
+proxied (TLS always terminates at the origin, never at the proxy), with
 `TlsPolicy` being exactly the slice of tls's `TlsOptions` that package
 documents as caller policy: `certificateVerification`
 (`"none"` / `"chrome"` / `"custom"`), the `certificatePolicy` sub-policy of
 the `"custom"` mode, and the raw-DER `trustAnchors` field. Fetch resolves the
-object ONCE at `createClient` — an absent mode becomes an explicit
+object ONCE at `createClient`: an absent mode becomes an explicit
 `"chrome"`, anchors are validated + copied + frozen, and a verifying mode
 with no anchor source anywhere falls back to the runtime root store or raises
-`FetchConfigError` — then threads the resolved policy onto every handshake.
+`FetchConfigError`. Then fetch threads the resolved policy onto every handshake.
 The README of @browsercore/tls ("Certificate verification modes") owns the
 per-mode semantics and the sub-policy flags.
 
@@ -345,7 +345,7 @@ const client = createClient({
 - **Anchor resolution order.** When a connection verifies, the anchors are, in
   order: `tls.certificatePolicy.trustAnchors` / `tls.trustAnchors` (the
   caller's explicit store), then the client-level `trustAnchors` option, then
-  the runtime's own root store `platform.trust.rootStore()` — resolved
+  the runtime's own root store `platform.trust.rootStore()`, resolved
   lazily (only when a mode actually needs it), at most once per client, and
   validated + copied + frozen exactly like the `trustAnchors` option. The
   default and an explicit `"chrome"` therefore both work out of the box
@@ -353,11 +353,11 @@ const client = createClient({
 - **Every anchor source is validated eagerly**: each entry must be a non-empty
   byte view of raw DER bytes; violations raise `FetchConfigError` at
   `createClient`, never a per-connection error. An explicitly EMPTY
-  `tls.certificatePolicy.trustAnchors` array counts as "no anchors given" —
-  fetch then applies the next source in the order above (tls's own rule for a
+  `tls.certificatePolicy.trustAnchors` array counts as "no anchors given",
+  and fetch then applies the next source in the order above (tls's own rule for a
   raw `connectTls` call differs there: empty anchors in `"custom"` mode raise
   its typed option error). Anchors carried through BOTH fetch-owned keys
-  (`trustAnchors` and `tls.trustAnchors` — they thread onto the same
+  (`trustAnchors` and `tls.trustAnchors`; they thread onto the same
   `connectTls` field) are not an error either: the order above holds and the
   more specific surface wins. A `null` `tls` or a `null`
   `tls.certificatePolicy` (a JS caller) behaves exactly like an absent option.
@@ -367,38 +367,38 @@ const client = createClient({
 - **Verifying modes need an anchor source**: `"chrome"`/`"custom"` (explicit or
   the default) with no explicit anchors and no `platform.trust.rootStore`
   capability (or an empty runtime store) raise `FetchConfigError` at
-  `createClient` — before any I/O.
+  `createClient`, before any I/O.
 - **`"none"` refuses anchors**: `certificateVerification: "none"` skips every
-  certificate check, so carrying anchors beside it — through
-  `tls.trustAnchors` or the client-level `trustAnchors` option — raises
+  certificate check, so carrying anchors beside it, through
+  `tls.trustAnchors` or the client-level `trustAnchors` option, raises
   `FetchConfigError` at `createClient` (tls rejects the same combination at
   `connectTls` entry; fetch catches the misconfiguration at its call site).
 - **No fingerprint overrides.** `TlsPolicy` carries the certificate surface
-  only. Every fingerprint-owning field — the browser profile and the
+  only. Every fingerprint-owning field, the browser profile and the
   ClientHello it controls (cipher suites, extension order, key shares,
-  signature algorithms), plus ALPN and the SNI server name — stays
+  signature algorithms) plus ALPN and the SNI server name, stays
   profile-owned; a key outside the policy surface inside the `tls` object
   raises `FetchConfigError` at `createClient` naming the key. Likewise
   `crypto`/`events`/`compression`/`clock` (platform adapters fetch wires
   itself) and per-connection knobs (`transport`, `handshakeTimeoutMs`,
-  `onDebug`, `resumptionTicket`) are rejected there — the option is a policy
+  `onDebug`, `resumptionTicket`) are rejected there: the option is a policy
   dial, not a second `connectTls` surface.
 - **Survives redirects, resends and proxies**: the resolved policy is
-  client-level state — every fresh dial (a redirect, a stale-connection
+  client-level state: every fresh dial (a redirect, a stale-connection
   resend, a CONNECT tunnel) carries the same options and the same frozen
   anchor copy.
 - **Client-level only**: a per-request override would need its own
-  connection-pool key, so there is deliberately no per-request option —
+  connection-pool key, so there is deliberately no per-request option;
   create a second client instead.
 
 ### HTTP/2 preface PING connection check (opt-in)
 
 `FetchClientOptions.prefacePing` enables the HTTP/2 preface-PING connection
-check on every HTTP/2 connection the client establishes — the same check
+check on every HTTP/2 connection the client establishes, the same check
 Chromium runs (`MaybeSendPrefacePing`, net/spdy/spdy_session.cc): before the
 connection writes a request's HEADERS frame or a non-empty DATA frame, if no
 frame has been READ for `idleMs` it first writes a PING (stream 0, opaque data
-= a per-connection counter) and continues immediately — the ACK is not waited
+= a per-connection counter) and continues immediately; the ACK is not waited
 for. If nothing is then read for `hungMs`, the connection is torn down and
 every in-flight request rejects with `Http2PingTimeoutError` (Chromium's
 `ERR_HTTP2_PING_FAILED`). Any inbound frame (SETTINGS, PING ACK, DATA,
@@ -406,7 +406,7 @@ WINDOW_UPDATE, …) counts as read activity; writes never count.
 
 Without the check, a connection the server has silently closed is only
 discovered when a request fails on it; with the check, that is discovered at
-reuse time — the frame sequence a real browser sends before reusing an idle
+reuse time: the frame sequence a real browser sends before reusing an idle
 connection.
 
 ```ts
@@ -428,7 +428,7 @@ const client = createClient({
   (the TLS handshake below the h2 layer has already run at that point); the
   hung-check failure surfaces as `Http2PingTimeoutError`.
 - **Client-level only**: a per-request override would need its own
-  connection-pool key, so there is deliberately no per-request option —
+  connection-pool key, so there is deliberately no per-request option;
   create a second client instead.
 
 ### HTTP/2 fingerprint vectors from the profile
@@ -436,28 +436,28 @@ const client = createClient({
 On every HTTP/2 connection, fetch seeds the connection preface and the request
 HEADERS frames from the active browser profile:
 
-- **HEADERS priority block** — a profile that declares `http2.headersPriority`
+- **HEADERS priority block**: a profile that declares `http2.headersPriority`
   (the profiles package documents which profiles declare one) sends that block
   on EVERY request HEADERS frame: the PRIORITY flag and the 5-byte priority
-  block before the header block fragment — for the Chrome profile
+  block before the header block fragment. For the Chrome profile
   `{ exclusive: true, streamDependency: 0, weight: 0xff }`, i.e. the on-wire
   bytes `80 00 00 00 ff`. The PRIORITY flag rides on every request HEADERS
-  alongside END_HEADERS; END_STREAM does not — a bodyless GET sends flags
+  alongside END_HEADERS; END_STREAM does not: a bodyless GET sends flags
   `0x25` (END_STREAM | END_HEADERS | PRIORITY), a request with a body `0x24`.
   Profiles that do not declare a block send HEADERS
   without the PRIORITY flag and without any block, and a client without a
-  profile does the same — fetch never invents a block the profile does not
+  profile does the same; fetch never invents a block the profile does not
   declare.
-- **Request header order** — the profile's `http1.headerOrder` (minus `host`
+- **Request header order**: the profile's `http1.headerOrder` (minus `host`
   and `connection`, which have no place on an h2 request) orders the regular
   headers of every request HEADERS frame; headers the list does not name
   (chrome-140's h2-only `priority`, cookies, caller-supplied extras) append
-  after it — real Chrome's h2 request ends `… accept-encoding, accept-language,
+  after it. Real Chrome's h2 request ends `… accept-encoding, accept-language,
   priority` (chrome-136 capture).
-- **h2-only default headers** — a profile that declares
+- **h2-only default headers**: a profile that declares
   `http2.http2DefaultHeaders` (again: the profiles package is the source of
   truth for which headers each browser declares) has those headers applied as
-  defaults on every HTTP/2 request. They are h2-only — real browsers do not
+  defaults on every HTTP/2 request. They are h2-only. Real browsers do not
   send them over HTTP/1.1, and neither does fetch: they are applied in the h2
   dispatcher, never on an HTTP/1.1 wire. An explicit header on the request
   wins; the profile default never overwrites or duplicates it.
@@ -470,11 +470,11 @@ HEADERS frames from the active browser profile:
 | `createClient()` | function | Build a reusable client with defaults |
 | `FetchClient` | interface | Reusable client (fetch + close) |
 | `FetchClientOptions` | interface | Client defaults (cookie jar, profile, timeout, proxy, trustAnchors, tls, prefacePing, Platform) |
-| `TlsPolicy` | type alias | The certificate-verification option surface threaded through `FetchClientOptions.tls` — a pick of `@browsercore/tls`'s `TlsOptions`: `certificateVerification`, `certificatePolicy`, `trustAnchors` |
+| `TlsPolicy` | type alias | The certificate-verification option surface threaded through `FetchClientOptions.tls`, a pick of `@browsercore/tls`'s `TlsOptions`: `certificateVerification`, `certificatePolicy`, `trustAnchors` |
 | `PrefacePingOptions` | type re-export | `prefacePing` option shape (`idleMs` / `hungMs`), canonical home `@browsercore/http2` |
 | `FetchOptions` | interface | Per-request options (method, headers, body, profile, signal, …) |
 | `FetchResponse` | interface | Response (status, headers, body()/json()/text(), clone(), getHeaderValues(), getSetCookie()) |
-| `FetchRequestId` | branded type | `string & { __brand: "FetchRequestId" }` — opaque id for logging / correlation (client id, `FetchError.requestId`) |
+| `FetchRequestId` | branded type | `string & { __brand: "FetchRequestId" }`, opaque id for logging / correlation (client id, `FetchError.requestId`) |
 | `ParsedUrl` | interface | Parsed + validated URL the client dispatches against (scheme/host/port/path/query/fragment) |
 | `FetchMethod` | type union | `GET \| POST \| PUT \| PATCH \| DELETE \| HEAD \| OPTIONS` |
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
@@ -489,13 +489,13 @@ HEADERS frames from the active browser profile:
 | `Clock` / `TimerHandle` | type re-export | Injected time source, canonical home `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock` over the platform globals |
 | `REQUEST_RESEND_EVENT` | const | Event bus name (`"requestResend"`) of the one event emitted per stale-connection resend |
-| `RequestResendEventName` | type | `typeof REQUEST_RESEND_EVENT` — the event name for typed subscribe surfaces |
+| `RequestResendEventName` | type | `typeof REQUEST_RESEND_EVENT`, the event name for typed subscribe surfaces |
 | `RequestResendEvent` | interface | Frozen resend event payload (attempt, budget class, reason, protocol, reuse/response-started flags, method/host/path, error kind chain) |
 | `ResendDecision` / `ResendRetryReason` / `ResendReturnReason` / `ResendBudgetClass` | type union | The pure classifier's outcome vocabulary (src/retry.ts) |
 | `ResendAttemptOutcome` / `ResendBudgetsUsed` / `ResendClassificationInput` | interface | Classifier inputs |
-| `WireProtocol` | type union | `"http1" \| "http2"` — the wire protocol of a pooled connection / resend event |
+| `WireProtocol` | type union | `"http1" \| "http2"`, the wire protocol of a pooled connection / resend event |
 | `MAX_RESENDS_ON_CONNECTION_ERRORS` / `MAX_RESENDS_REFUSED_STREAM` / `MAX_RESENDS_ON_REQUEST_TIMEOUT` | const | Per-request resend budgets: 50 / 2 / 1 (Chromium's caps) |
-| `assertNever` | function | Exhaustiveness helper — call in the `default` branch of a switch over a union (`default: assertNever(x)`) |
+| `assertNever` | function | Exhaustiveness helper, call in the `default` branch of a switch over a union (`default: assertNever(x)`) |
 
 The option types speak canonical `@browsercore/contracts` types
 (`ProxyConfig`, `ProfileId`, `Clock`, `Transport`, `CryptoProvider`);
@@ -518,13 +518,13 @@ by drift alarms in the cookies test suite.
 
 The dependency edges only point down: no package listed under
 `@browsercore/fetch` imports it back. None of them imports a Node builtin
-either — the entire closure is runtime-agnostic (`node:net`, `node:crypto`,
+either: the entire closure is runtime-agnostic (`node:net`, `node:crypto`,
 `node:dns`, `node:events` implementations are injected through the Platform;
 only the composition root imports them).
 
 ## Contributing
 
-Contributions are welcome: bug reports, reproductions, docs and code alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the full guide lives in the [browsersmith repo](https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md). First timer? Check the [`good first issue`](https://github.com/jverneuer/browsercore-fetch/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label. Security issues: [SECURITY.md](SECURITY.md), never a public issue.
+Contributions are welcome: bug reports, reproductions, docs and code alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the full guide lives in the [browsersmith repo](https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md). For a first contribution, check the [`good first issue`](https://github.com/jverneuer/browsercore-fetch/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label. Security issues: [SECURITY.md](SECURITY.md), never a public issue.
 
 ## License
 
@@ -533,6 +533,6 @@ MIT
 
 <div align="center">
 
-🦄 You scrolled past the entire dependency graph to get here. That earns you a unicorn, and per unicorn statute §1 your day will now be amazing. Congratulations.
+You scrolled past the entire dependency graph to get here. That earns you a unicorn, and per unicorn statute §1 your day will now be amazing. Congratulations.
 
 </div>
