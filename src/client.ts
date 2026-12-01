@@ -1164,7 +1164,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                     const location = response.headers["location"];
                     throw new RedirectError(
                         `redirect limit exceeded (${policy.maxRedirects})`,
-                        location === undefined ? undefined : { location },
+                        location === undefined ? { redirectCount } : { location, redirectCount },
                     );
                 }
                 const location = response.headers["location"];

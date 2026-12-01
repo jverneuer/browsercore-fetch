@@ -179,7 +179,8 @@ any I/O, matching the Fetch standard and Chromium's refusal to send one.
 
 Every failure is a typed `FetchError` subclass carrying `kind` for matching,
 plus `details` and `cause`, and — where the failing site knows them — `url`
-and `requestId`. `FetchTimeoutError` also carries `timeoutMs`;
+and `requestId`. `FetchTimeoutError` also carries `timeoutMs`; `RedirectError`
+carries `location` and the number of redirects followed (`redirectCount`);
 `ProtocolError` carries the ALPN `offeredProtocols` and `selectedProtocol`.
 
 ### Resending on a stale connection
@@ -516,7 +517,7 @@ HEADERS frames from the active browser profile:
 | `FetchError` | class | Base typed error (kind/details/cause) |
 | `FetchConfigError` | class | Invalid client configuration (e.g. a bad `trustAnchors` entry), raised at `createClient` |
 | `FetchTimeoutError` | class | Request exceeded timeout; carries `timeoutMs`, `url`, `requestId` |
-| `RedirectError` | class | Redirect loop / limit exceeded; carries `location` |
+| `RedirectError` | class | Redirect loop / limit exceeded; carries `location` and the followed `redirectCount` |
 | `ProtocolError` | class | ALPN negotiation failure |
 | `FetchProxyError` | class | Proxy tunnel failure (wrapped proxy `kind` on `proxyKind`) |
 | `ProxyConfig` / `ProxyScheme` | type re-export | Proxy endpoint shape, canonical home `@browsercore/contracts` |

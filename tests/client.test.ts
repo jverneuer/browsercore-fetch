@@ -381,6 +381,8 @@ describe("client — redirect policy: follow", () => {
             } catch (err) {
                 expect((err as RedirectError).message).toContain("redirect limit exceeded");
                 expect((err as RedirectError).message).toContain("2");
+                // Two redirects were followed before the limit fired (#117).
+                expect((err as RedirectError).redirectCount).toBe(2);
             }
         } finally {
             await client.close();
