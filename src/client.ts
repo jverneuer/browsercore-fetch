@@ -31,7 +31,7 @@ import type {
 } from "@browsercore/contracts";
 import { createCookieJar, CookieDomainError, type CookieJar } from "@browsercore/cookies";
 import { getProfile, type BrowserProfile } from "@browsercore/profiles";
-import { AbortError, FetchConfigError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
+import { AbortError, FetchConfigError, FetchError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
 import type { PrefacePingOptions } from "@browsercore/http2";
 import type { CertificatePolicy } from "@browsercore/tls";
 import { dispatchHttp1, dispatchHttp2, type PooledConnection } from "./dispatch.js";
@@ -295,6 +295,28 @@ function resolveProxy(options: FetchOptions | undefined, defaults: FetchClientOp
 /** Resolve the effective timeout from options + client defaults. */
 function resolveTimeout(options: FetchOptions | undefined, defaults: FetchClientOptions | undefined): number {
     return options?.timeoutMs ?? defaults?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * Reject a body on GET or HEAD before any I/O.
+ *
+ * The Fetch standard's Request constructor throws a TypeError for it and
+ * Chromium refuses to send one ("Request with GET/HEAD method cannot have
+ * body."); a server that receives the bytes often answers 400, so writing
+ * them would not behave like the impersonated browser. Raised at the request
+ * boundary, ahead of URL parsing and long before a dial.
+ */
+function assertBodyAllowed(input: string, options: FetchOptions | undefined): void {
+    if (options?.body === undefined) {
+        return;
+    }
+    const method = options.method ?? "GET";
+    if (method === "GET" || method === "HEAD") {
+        throw new FetchError(`${method} requests cannot have a body`, {
+            url: input,
+            details: { method },
+        });
+    }
 }
 
 /**
@@ -1175,6 +1197,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     return {
         id,
         async fetch(input: string, opts?: FetchOptions): Promise<FetchResponse> {
+            assertBodyAllowed(input, opts);
             const url = parseUrl(input);
             const response = await dispatch(url, opts);
             return followRedirects(url, response, opts, 0);

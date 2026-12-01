@@ -170,6 +170,11 @@ client the same way and does not clear the jar either.
 bodyless GET, a 303 rewrites every method except GET and HEAD the same way,
 and 307/308 preserve the method and body.
 
+### Request bodies
+
+A body on a GET or HEAD request is rejected with a typed `FetchError` before
+any I/O, matching the Fetch standard and Chromium's refusal to send one.
+
 ### Resending on a stale connection
 
 A request that fails on a REUSED keep-alive connection before ANY response
