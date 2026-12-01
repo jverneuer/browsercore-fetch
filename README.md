@@ -162,6 +162,14 @@ the client-created one — untouched, so a session stored in a caller-supplied j
 survives the client that filled it. The one-shot `fetch()` closes its internal
 client the same way and does not clear the jar either.
 
+### Redirects
+
+`follow` (the default) follows 301, 302, 303, 307 and 308 up to
+`maxRedirects`; `manual` returns the 3xx response; `error` raises
+`RedirectError`. Per the Fetch standard, a 301 or 302 rewrites a POST to a
+bodyless GET, a 303 rewrites every method except GET and HEAD the same way,
+and 307/308 preserve the method and body.
+
 ### Resending on a stale connection
 
 A request that fails on a REUSED keep-alive connection before ANY response

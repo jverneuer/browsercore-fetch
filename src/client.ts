@@ -1150,11 +1150,16 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                     return response;
                 }
                 const nextUrl = resolveRedirectUrl(initialUrl, location);
-                // 303 See Other: convert to GET and strip the body unless the
-                // original method was HEAD or GET (RFC 7231 §6.4.4).
+                // Redirect method rewrite (Fetch standard, HTTP-redirect
+                // fetch; Chromium's ComputeMethodForRedirect): a 301 or 302
+                // rewrites POST to a bodyless GET, a 303 rewrites every method
+                // except GET/HEAD, and 307/308 preserve both method and body.
                 let nextOpts: FetchOptions | undefined = opts;
                 const prevMethod = opts?.method ?? "GET";
-                if (response.status === 303 && opts && !METHODS_PRESERVED_ON_303.has(prevMethod)) {
+                const rewritesToGet =
+                    (response.status === 303 && !METHODS_PRESERVED_ON_303.has(prevMethod)) ||
+                    ((response.status === 301 || response.status === 302) && prevMethod === "POST");
+                if (opts && rewritesToGet) {
                     const { body: _body, ...rest } = opts;
                     nextOpts = { ...rest, method: "GET" };
                 }

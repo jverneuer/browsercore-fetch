@@ -545,6 +545,69 @@ describe("client — 303 See Other body stripping", () => {
     });
 });
 
+// The Fetch standard's HTTP-redirect fetch rewrites 301/302 POST to a bodyless
+// GET (Chromium's ComputeMethodForRedirect does the same); 307/308 preserve
+// method and body, and 301/302 leave non-POST methods alone.
+describe("client — 301/302 redirect a POST to a bodyless GET (#114)", () => {
+    interface TargetHit {
+        readonly method: string;
+        readonly body: string;
+    }
+
+    function installRedirectBackend(): { factory: (host: string, port: number) => Transport; close: () => Promise<void>; hits: TargetHit[] } {
+        const hits: TargetHit[] = [];
+        const { factory, close } = installBackend((req) => {
+            if (req.url === "/target") {
+                hits.push({ method: req.method, body: new TextDecoder().decode(req.body) });
+                return { status: 200, statusText: "OK", body: "ok" };
+            }
+            const status = Number(req.url.slice(2));
+            return { status, statusText: "Redirect", headers: { location: "/target" }, body: "" };
+        });
+        return { factory, close, hits };
+    }
+
+    it("rewrites POST -> GET and drops the body on 301 and 302 only", async () => {
+        const { factory, close, hits } = installRedirectBackend();
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, events });
+        try {
+            for (const status of [301, 302, 303, 307, 308]) {
+                const response = await client.fetch(`http://example.com/r${status}`, {
+                    method: "POST",
+                    body: "p=1",
+                });
+                expect(response.status).toBe(200);
+            }
+            expect(hits).toEqual([
+                { method: "GET", body: "" },
+                { method: "GET", body: "" },
+                { method: "GET", body: "" },
+                { method: "POST", body: "p=1" },
+                { method: "POST", body: "p=1" },
+            ]);
+        } finally {
+            await client.close();
+            await close();
+        }
+    });
+
+    it("leaves a non-POST method and its body intact on 301/302", async () => {
+        const { factory, close, hits } = installRedirectBackend();
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, events });
+        try {
+            const response = await client.fetch("http://example.com/r301", {
+                method: "PUT",
+                body: "keep-me",
+            });
+            expect(response.status).toBe(200);
+            expect(hits).toEqual([{ method: "PUT", body: "keep-me" }]);
+        } finally {
+            await client.close();
+            await close();
+        }
+    });
+});
+
 /** Names of the cookies a jar holds for the fake origin, in store order. */
 function jarNames(jar: ReturnType<typeof createCookieJar>): string[] {
     return jar
