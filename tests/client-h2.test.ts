@@ -291,3 +291,44 @@ describe("client — http2 request fidelity (host removal, accept-encoding, prio
         }
     });
 });
+
+describe("client — a take that resolves after settle (#111)", () => {
+    it("releases the connection instead of dispatching on it", async () => {
+        let resolveTake: (value: unknown) => void = () => {};
+        const take = new Promise((resolve) => {
+            resolveTake = resolve;
+        });
+        const pooled = {
+            protocol: "http1" as const,
+            id: "h1-late",
+            conn: {},
+            transport: {},
+            rawTransport: {},
+            reused: false,
+            inFlight: true,
+        };
+        fakePool.getConnection.mockReset().mockReturnValue(take);
+        fakePool.release.mockReset();
+        fakePool.drain.mockReset().mockResolvedValue(undefined);
+
+        const client = createClient({ platform });
+        const controller = new AbortController();
+        try {
+            const pending = client.fetch("https://example.com/late", { signal: controller.signal }).then(
+                () => undefined,
+                (err: unknown) => err,
+            );
+            await vi.waitFor(() => expect(fakePool.getConnection).toHaveBeenCalledTimes(1));
+            // Settle the request while its dial is still pending, then let the
+            // take resolve: the dispatch must hand the connection back to the
+            // pool rather than writing a request to it.
+            controller.abort();
+            resolveTake(pooled);
+            const failure: unknown = await pending;
+            expect((failure as { readonly kind?: string }).kind).toBe("AbortError");
+            expect(fakePool.release).toHaveBeenCalledWith(expect.anything(), undefined, pooled);
+        } finally {
+            await client.close();
+        }
+    });
+});

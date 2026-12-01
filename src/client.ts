@@ -1043,7 +1043,13 @@ export function createClient(options?: FetchClientOptions): FetchClient {
             return true;
         };
 
+        // The current attempt's in-flight dial, if it is still establishing
+        // (#111). `pooledRef` is assigned only after `pool.getConnection`
+        // resolves, so the timeout/abort paths must hold this handle to tear
+        // down a pending TLS handshake instead of leaving its socket running.
+        let activeDialAbort: AbortController | undefined;
         const onAbort = (): void => {
+            activeDialAbort?.abort();
             finishWithError(new AbortError("request aborted", { url: target }));
         };
         opts?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1067,7 +1073,13 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                         // Arms on the resolved Clock (audit #6) — never a bare
                         // setTimeout — so a manual-advance test Clock fires it
                         // at an exact virtual instant.
+                        const dialAbort = new AbortController();
+                        activeDialAbort = dialAbort;
                         const attemptTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
+                            // A dial still in flight is destroyed here, on the
+                            // timeout path itself (#111): it is not in the pool
+                            // and `pooledRef` does not exist yet.
+                            dialAbort.abort();
                             finishWithError(new FetchTimeoutError(timeoutMs, { url: target, requestId: id }));
                         });
                         // Flipped the moment a response is received — the
@@ -1085,7 +1097,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                             // resend rule is inherently serial — Chromium's
                             // STATE_CREATE_STREAM loop is too).
                             // eslint-disable-next-line no-await-in-loop
-                            const pooled = await pool.getConnection(url, profileId, proxy);
+                            const pooled = await pool.getConnection(url, profileId, proxy, dialAbort.signal);
                             if (settled) {
                                 pool.release(url, proxy, pooled);
                                 return;
