@@ -194,8 +194,8 @@ export interface ConnectionPool {
      * `signal` aborts THIS dial (#111): an establishment still in flight when
      * the request times out or aborts is destroyed rather than left running
      * unattended (`pooledRef` exists only after the take resolves, so the
-     * timeout path otherwise had nothing to tear down). The abort closes the
-     * dial's raw transport as soon as one exists; if the handshake completed
+     * timeout path otherwise had nothing to tear down). The abort destroys the
+     * dial's raw socket as soon as one exists; if the handshake completed
      * first, the fresh connection is retired instead of stored.
      */
     getConnection(url: ParsedUrl, profileId: ProfileId | undefined, proxy?: ProxyConfig, signal?: AbortSignal): Promise<PooledConnection>;
@@ -276,9 +276,10 @@ async function establishOverTransport<T>(transport: Transport, establish: () => 
  * after the handshake completes — so without this tracking a request that
  * times out (or aborts, or a client that closes) while its dial is pending has
  * nothing to tear down: the socket stays open for the life of the process.
- * `abort()` destroys the dial's raw transport as soon as one exists, which
- * unblocks the pending handshake; if the handshake completed first, the caller
- * retires the fresh connection instead of storing it.
+ * `abort()` destroys the dial's raw socket as soon as one exists (a graceful
+ * transport close is the fallback when only a test-seam transport does),
+ * which unblocks the pending handshake; if the handshake completed first, the
+ * caller retires the fresh connection instead of storing it.
  */
 interface PendingDial {
     abort(): void;
@@ -623,8 +624,8 @@ export function createPool(
      * The pending-dial set is the only reference to an establishment that has
      * not stored an entry yet. `signal` aborts THIS dial when its request times
      * out or aborts; `drain()` aborts whatever is still pending. Aborting
-     * closes the raw transport as soon as one exists, which unblocks the
-     * handshake; if the handshake completed first, the fresh connection is
+     * destroys the captured raw socket as soon as one exists, which unblocks
+     * the handshake; if the handshake completed first, the fresh connection is
      * retired instead of stored so it can never be handed to the dead caller.
      */
     async function establishTracked(

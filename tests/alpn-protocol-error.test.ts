@@ -64,9 +64,7 @@ async function listenRawAlert(description: number): Promise<{ server: NetServer;
         // description as given.
         const record = new Uint8Array([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, description]);
         const server = createNetServer((socket) => {
-            // Answer the ClientHello: a server that rejects before reading the
-            // request is not a real TLS peer, and an immediate pre-read write
-            // can race the client's record pump.
+            // Answer the ClientHello with the fatal alert record.
             socket.once("data", () => {
                 socket.write(record);
             });

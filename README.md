@@ -146,6 +146,12 @@ it. A request that would otherwise take an already-dead connection redials
 transparently within the same request. Client-initiated closes
 (`client.close()`) and idle eviction are unaffected.
 
+`close()` also aborts dials still in flight. A TCP/TLS establishment that has
+not resolved yet is tracked by the pool separately from its stored entries:
+the request's own timeout destroys the socket of the dial it started, and
+`drain()` tears down every dial still pending. A slow or silent TLS peer
+therefore cannot leak a client socket for the life of the process.
+
 Timeout and abort handling acts on the connection the failing request actually
 used, never on the pool key: a request that force-closes its connection cannot
 touch a different connection that a concurrent request established for the
@@ -182,6 +188,15 @@ plus `details` and `cause`, and — where the failing site knows them — `url`
 and `requestId`. `FetchTimeoutError` also carries `timeoutMs`; `RedirectError`
 carries `location` and the number of redirects followed (`redirectCount`);
 `ProtocolError` carries the ALPN `offeredProtocols` and `selectedProtocol`.
+
+An ALPN rejection is a `ProtocolError`: when the server answers the
+ClientHello with the fatal `no_application_protocol` alert, fetch raises it
+with the offered list (`["h2", "http/1.1"]`) and `selectedProtocol`
+undefined, and keeps the typed TLS handshake error — its structured
+`receivedAlert` included — on `cause`. Any other handshake alert (a
+`decode_error`, for example) is not an ALPN failure and surfaces as the base
+`FetchError`. A misspelled key inside `tls.certificatePolicy` raises
+`FetchConfigError` at `createClient`, naming every unknown key.
 
 ### Resending on a stale connection
 
@@ -277,6 +292,22 @@ callers reject as well. The pool participates: an https entry is checked for
 liveness on its TLS adapter at handout, and a TLS stream that dies while the
 connection sits idle evicts the entry, so the next request dials fresh and is
 never written to a dead stream.
+
+### HTTP/1.1 header order
+
+Request headers go out in the active profile's `http1.headerOrder`: the
+profile's own fields — its default headers, the generated `Host`, the
+`Connection` value, the accept-encoding default — in exactly the declared
+sequence, with `Host` wherever the profile places it. Every header the list
+does not name (caller extras, cookies, `content-length`) appends after them.
+The profile's `http1.connection` value (`keep-alive` on the shipped Chrome,
+Firefox and Safari profiles) is sent as the `Connection` header.
+
+HTTP/1.1 only. The HTTP/2 dispatcher derives its regular-header order from the
+same list minus `host`/`connection`; connection-specific fields (`connection`,
+`proxy-connection`, `keep-alive`, `transfer-encoding`, `upgrade`) are stripped
+on the h2 wire per RFC 9113 §8.2.2, field names are lowercased, and `host` is
+folded into `:authority`.
 
 ### Proxied requests
 
@@ -397,6 +428,13 @@ const client = createClient({
   `connectTls` field) are not an error either: the order above holds and the
   more specific surface wins. A `null` `tls` or a `null`
   `tls.certificatePolicy` (a JS caller) behaves exactly like an absent option.
+- **Sub-policy keys are validated too.** A key inside
+  `tls.certificatePolicy` that `CertificatePolicy` does not declare (a typo'd
+  `trustAnchorzzz`, `minimumRsaKeyBit`, …) raises `FetchConfigError` at
+  `createClient`, naming every unknown key, before any I/O. The accepted list
+  mirrors `@browsercore/tls` 0.6.0's own check, so a misspelled anchor key can
+  never silently fall back to another anchor source. Known fields carrying bad
+  values stay tls's typed option errors.
 - **Conflicting combinations WITHIN the tls surface** (e.g. `tls.trustAnchors`
   together with `tls.certificatePolicy.trustAnchors`) are threaded verbatim
   and rejected by tls itself with its typed option error before any I/O.
@@ -515,7 +553,7 @@ HEADERS frames from the active browser profile:
 | `FetchMethod` | type union | `GET \| POST \| PUT \| PATCH \| DELETE \| HEAD \| OPTIONS` |
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
 | `FetchError` | class | Base typed error (kind/details/cause) |
-| `FetchConfigError` | class | Invalid client configuration (e.g. a bad `trustAnchors` entry), raised at `createClient` |
+| `FetchConfigError` | class | Invalid client configuration (a bad `trustAnchors` entry, an unknown `tls.certificatePolicy` key), raised at `createClient` |
 | `FetchTimeoutError` | class | Request exceeded timeout; carries `timeoutMs`, `url`, `requestId` |
 | `RedirectError` | class | Redirect loop / limit exceeded; carries `location` and the followed `redirectCount` |
 | `ProtocolError` | class | ALPN negotiation failure |

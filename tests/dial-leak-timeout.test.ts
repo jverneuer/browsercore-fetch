@@ -112,7 +112,7 @@ describe("in-flight dial teardown (#111)", () => {
         }
         expect(failure).toBeInstanceOf(FetchTimeoutError);
         expect((failure as FetchTimeoutError).timeoutMs).toBe(300);
-        // The server observes its socket close: the dial's raw transport was
+        // The server observes its socket close: the dial's raw socket was
         // destroyed on the timeout path, before any close().
         await waitFor(() => accepted.length === 1, "server-side accept");
         await bounded(serverCloses.get(accepted[0] as NetSocket) as Promise<void>, "server-side socket close");
