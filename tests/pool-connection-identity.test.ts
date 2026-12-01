@@ -270,7 +270,9 @@ describe("pool — concurrent establishes for one key (identity bookkeeping)", (
             expect(transports[1]?.state.state).toBe("open");
 
             // The POOLED entry is still c1 — a fresh take reuses it and dials
-            // nothing new.
+            // nothing new. c1 must be returned first: an HTTP/1.1 connection
+            // is exclusive while a request holds it.
+            pool.release(url("http://example.com/"), undefined, c1);
             const again = await pool.getConnection(url("http://example.com/"), undefined);
             expect(again).toBe(c1);
             expect(transports).toHaveLength(2);
@@ -281,6 +283,7 @@ describe("pool — concurrent establishes for one key (identity bookkeeping)", (
             await flush();
             expect(transports[1]?.closeCount).toBe(1);
             expect(transports[0]?.closeCount).toBe(0);
+            pool.release(url("http://example.com/"), undefined, again);
             const afterRelease = await pool.getConnection(url("http://example.com/"), undefined);
             expect(afterRelease).toBe(c1);
             expect(transports).toHaveLength(2);
@@ -311,7 +314,9 @@ describe("pool — concurrent establishes for one key (identity bookkeeping)", (
             expect(transports[1]?.closeCount).toBe(0);
             expect(transports[1]?.state.state).toBe("open");
 
-            // c2 survives as the pooled entry: no re-dial, same connection.
+            // c2 survives as the pooled entry: no re-dial, same connection
+            // once its borrow is returned (HTTP/1.1 exclusivity).
+            pool.release(url("http://example.com/"), undefined, c2);
             const again = await pool.getConnection(url("http://example.com/"), undefined);
             expect(again).toBe(c2);
             expect(transports).toHaveLength(2);
@@ -336,6 +341,8 @@ describe("pool — concurrent establishes for one key (identity bookkeeping)", (
             pool.teardown(url("http://example.com/"), undefined, c2);
             expect(transports[1]?.closeCount).toBe(1);
             expect(transports[0]?.closeCount).toBe(0);
+            // c1 is returned before the fresh take (HTTP/1.1 exclusivity).
+            pool.release(url("http://example.com/"), undefined, c1);
             const again = await pool.getConnection(url("http://example.com/"), undefined);
             expect(again).toBe(c1);
             expect(transports).toHaveLength(2);
@@ -367,6 +374,8 @@ describe("pool — concurrent establishes for one key (identity bookkeeping)", (
             const c2 = await p2;
             expect(transports).toHaveLength(2);
             expect(transports[1]?.state.state).toBe("open");
+            // c2 is returned before the fresh take (HTTP/1.1 exclusivity).
+            pool.release(url("http://example.com/"), undefined, c2);
             const again = await pool.getConnection(url("http://example.com/"), undefined);
             expect(again).toBe(c2);
             expect(transports).toHaveLength(2);
@@ -435,7 +444,9 @@ describe("pool — interleaving pinning (identity bookkeeping)", () => {
             expect(c3).not.toBe(c1);
             expect(c3).not.toBe(c2);
 
-            // Ownership sits with the first completer: a fresh take reuses c1.
+            // Ownership sits with the first completer: a fresh take reuses c1
+            // once its borrow is returned (HTTP/1.1 exclusivity).
+            pool.release(url("http://example.com/"), undefined, c1);
             const again = await pool.getConnection(url("http://example.com/"), undefined);
             expect(again).toBe(c1);
 
@@ -447,6 +458,7 @@ describe("pool — interleaving pinning (identity bookkeeping)", () => {
             expect(transports[0]?.closeCount).toBe(0);
             expect(transports[1]?.closeCount).toBe(1);
             expect(transports[2]?.closeCount).toBe(1);
+            pool.release(url("http://example.com/"), undefined, again);
             expect(await pool.getConnection(url("http://example.com/"), undefined)).toBe(c1);
             expect(transports).toHaveLength(3);
         } finally {
@@ -466,6 +478,8 @@ describe("pool — interleaving pinning (identity bookkeeping)", () => {
             gates[0]?.resolve();
             const c1 = await p1;
             expect(c1).not.toBe(c2);
+            // c2 is returned before the fresh take (HTTP/1.1 exclusivity).
+            pool.release(url("http://example.com/"), undefined, c2);
             expect(await pool.getConnection(url("http://example.com/"), undefined)).toBe(c2);
             pool.release(url("http://example.com/"), undefined, c1);
             await flush();
@@ -493,6 +507,8 @@ describe("pool — interleaving pinning (identity bookkeeping)", () => {
             gates[2]?.resolve();
             const c3 = await p3;
             expect(c3).not.toBe(c2);
+            // c3 is returned before the fresh take (HTTP/1.1 exclusivity).
+            pool.release(url("http://example.com/"), undefined, c3);
             expect(await pool.getConnection(url("http://example.com/"), undefined)).toBe(c3);
             expect(transports).toHaveLength(3);
             // The stale handed-out connections retire at their releases

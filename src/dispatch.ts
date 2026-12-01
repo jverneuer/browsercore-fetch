@@ -98,8 +98,16 @@ function asHttpMethod(method: string): HttpMethod {
  * (exactly how Chromium models it: stream state, not transaction state), so
  * it lives here rather than in a wrapper — that keeps connection identity
  * stable for callers holding the reference across takes. The field is
- * monotonic false → true and the pool is its only writer; `reused` is
- * deliberately the one mutable field on this type for that reason.
+ * monotonic false → true and the pool is its only writer.
+ *
+ * `inFlight` marks a connection a request is currently using. HTTP/1.1 has
+ * no multiplexing — http1's `request()` is serial over one shared read
+ * buffer — so the pool must hand a connection to exactly ONE request at a
+ * time; a concurrent taker establishes another connection instead of
+ * interleaving its bytes with the in-flight request's. HTTP/2 multiplexes
+ * streams, so the flag is informational there: the pool still hands a live
+ * session to every taker. Both fields are mutable and the pool is their only
+ * writer.
  */
 export type PooledConnection =
     | {
@@ -109,6 +117,7 @@ export type PooledConnection =
           readonly transport: Transport;
           readonly rawTransport: Transport;
           reused: boolean;
+          inFlight: boolean;
       }
     | {
           readonly protocol: "http2";
@@ -117,6 +126,7 @@ export type PooledConnection =
           readonly transport: Transport;
           readonly rawTransport: Transport;
           reused: boolean;
+          inFlight: boolean;
       };
 
 /**
@@ -415,7 +425,7 @@ export async function establishConnection(
         // Settings are seeded into the connection preface via initialSettings
         // above; they cannot be mutated post-connect (see profile.ts).
         // reused starts false — a freshly dialed connection, by definition.
-        return { protocol: "http2", id: conn.id, conn, transport: httpTransport, rawTransport: transport, reused: false };
+        return { protocol: "http2", id: conn.id, conn, transport: httpTransport, rawTransport: transport, reused: false, inFlight: false };
     }
     // Default to HTTP/1.1 when ALPN is missing or selects http/1.1.
     // Thread the compression provider as the decompression backend: the
@@ -430,7 +440,7 @@ export async function establishConnection(
     // its state tracks the TLS stream, which can die without any TCP-level
     // close on the raw dial below.
     // reused starts false — a freshly dialed connection, by definition.
-    return { protocol: "http1", id: conn.id, conn, transport: httpTransport, rawTransport: transport, reused: false };
+    return { protocol: "http1", id: conn.id, conn, transport: httpTransport, rawTransport: transport, reused: false, inFlight: false };
 }
 
 /**
@@ -457,7 +467,7 @@ export async function establishHttp1OverTransport(
     // Plain-http/seam effective transport IS this transport (no TLS layer in
     // between — see PooledConnection doc).
     // reused starts false — a freshly dialed connection, by definition.
-    return { protocol: "http1", id: conn.id, conn, transport, rawTransport: transport, reused: false };
+    return { protocol: "http1", id: conn.id, conn, transport, rawTransport: transport, reused: false, inFlight: false };
 }
 
 /**

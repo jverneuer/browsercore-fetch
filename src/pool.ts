@@ -4,8 +4,12 @@
  * A pool maps each origin (host:port) — plus the proxy identity when a
  * connection is tunneled — to at most one pooled protocol connection
  * (HTTP/1.1 or HTTP/2). Connections are established lazily on first use and
- * reused for subsequent requests to the same key. Each entry carries an idle
- * eviction timer: a connection unused for `idleTimeoutMs` is closed and dropped.
+ * reused for subsequent requests to the same key. An HTTP/1.1 entry is
+ * EXCLUSIVE while a request is in flight (the protocol is serial); a
+ * concurrent take dials another connection, which the store path leaves
+ * unpooled rather than overwriting the incumbent. HTTP/2 sessions multiplex
+ * and stay shareable. Each entry carries an idle eviction timer: a
+ * connection unused for `idleTimeoutMs` is closed and dropped.
  *
  * The pool key includes the proxy (scheme/host/port + an opaque credentials
  * digest, see `poolKey`): two requests to the same origin through different
@@ -331,6 +335,7 @@ export function createPool(
      * this key in the meantime is a different socket and stays untouched.
      */
     function teardownBorrowed(key: PoolKey, pooled: PooledConnection): void {
+        pooled.inFlight = false;
         void pooled.rawTransport.close();
         if (pool.get(key) === pooled) {
             clearIdleTimer(key);
@@ -395,11 +400,11 @@ export function createPool(
      * closing it would waste a healthy socket, and pooling a second entry is
      * impossible (one entry per key). Instead it travels as a one-shot — the
      * caller's `release`/`teardown` retire it (identity mismatch → close), so
-     * it can never leak, and two racing establishes never share one
-     * connection (http1 has no stream multiplexing; concurrent request()
-     * calls on one connection would interleave response bytes). A later TAKE
-     * can still hand a borrowed incumbent to a second taker — that is the
-     * pre-existing shared-entry behavior, untouched here.
+     * it can never leak. The same race path serves a take that arrives while
+     * the incumbent HTTP/1.1 connection already has a request in flight: the
+     * take dials fresh, `storeEstablished` sees the live incumbent and leaves
+     * the fresh connection unpooled, so the concurrent request gets its own
+     * socket instead of interleaving bytes on the borrowed one.
      */
     function storeEstablished(key: PoolKey, pooled: PooledConnection, rawTransport: Transport): void {
         const incumbent = pool.get(key);
@@ -549,35 +554,55 @@ export function createPool(
                 // looks open — browsers never reuse a socket they know is
                 // dead, so neither do we).
                 if (isTransportOpen(existing.rawTransport) && isTransportOpen(existing.transport)) {
-                    // The connection is now in use — stop its idle TTL so it is not
-                    // evicted mid-request. It is restarted when returned to the pool.
-                    clearIdleTimer(key);
-                    // This handout IS a reuse: an entry in the pool got there by
-                    // a previous request releasing it, so the taker is speaking
-                    // on a keep-alive connection that already served traffic.
-                    // That is the stale-connection-resend precondition (Chromium's
-                    // stream_->IsConnectionReused(), http_network_transaction.cc
-                    // ShouldResendRequest) — the flag lives on the connection
-                    // itself (see PooledConnection doc) and only the pool writes
-                    // it, monotonic false → true. A fresh dial below never sets
-                    // it, so the dispatch loop can tell the two apart.
-                    existing.reused = true;
-                    return existing;
+                    // HTTP/1.1 is serial: a connection carrying a request is
+                    // EXCLUSIVE. Handing it to a second taker would put two
+                    // request heads on one socket and let http1's single shared
+                    // read buffer pair responses with the wrong request, so a
+                    // concurrent take falls through and dials its own
+                    // connection (which storeEstablished leaves unpooled rather
+                    // than overwriting the live incumbent). HTTP/2 multiplexes
+                    // streams, so its sessions stay shareable.
+                    const http1InUse = existing.protocol === "http1" && existing.inFlight;
+                    if (!http1InUse) {
+                        // The connection is now in use — stop its idle TTL so it is not
+                        // evicted mid-request. It is restarted when returned to the pool.
+                        clearIdleTimer(key);
+                        // This handout IS a reuse: an entry in the pool got there by
+                        // a previous request releasing it, so the taker is speaking
+                        // on a keep-alive connection that already served traffic.
+                        // That is the stale-connection-resend precondition (Chromium's
+                        // stream_->IsConnectionReused(), http_network_transaction.cc
+                        // ShouldResendRequest) — the flag lives on the connection
+                        // itself (see PooledConnection doc) and only the pool writes
+                        // it, monotonic false → true. A fresh dial below never sets
+                        // it, so the dispatch loop can tell the two apart.
+                        existing.reused = true;
+                        existing.inFlight = true;
+                        return existing;
+                    }
+                } else {
+                    // Dead entry: the server closed the connection between release
+                    // and this take and the close event has not been processed yet
+                    // (or was lost). Discard it and dial fresh below — the caller
+                    // gets one transparent redial inside the SAME take and never
+                    // sees the dead connection. No await has run since the pool.get
+                    // above, so this discard cannot race another pool mutation.
+                    discardDeadEntry(key, existing);
                 }
-                // Dead entry: the server closed the connection between release
-                // and this take and the close event has not been processed yet
-                // (or was lost). Discard it and dial fresh below — the caller
-                // gets one transparent redial inside the SAME take and never
-                // sees the dead connection. No await has run since the pool.get
-                // above, so this discard cannot race another pool mutation.
-                discardDeadEntry(key, existing);
             }
             const profile = profileId === undefined ? fallbackProfile : (lookupProfile(profileId) ?? fallbackProfile);
             const pooled = await establishAndStore(url, profile, proxy);
+            // A freshly dialed connection goes straight to its caller: mark it
+            // in flight so a concurrent HTTP/1.1 take cannot share the socket
+            // before the first request finishes.
+            pooled.inFlight = true;
             return pooled;
         },
         release(url: ParsedUrl, proxy: ProxyConfig | undefined, pooled: PooledConnection): void {
             const key = poolKey(url, proxy);
+            // The request is done with the connection either way; clear the
+            // exclusivity mark so a later HTTP/1.1 take may reuse it.
+            pooled.inFlight = false;
             if (pool.get(key) === pooled) {
                 // The borrowed connection is still the pooled entry: restart
                 // its idle TTL. The timer tracks the entry, so a connection

@@ -131,14 +131,19 @@ try {
 
 ### Connection pooling
 
-Connections are pooled per origin (host:port) and reused across requests. A
-connection unused for `idleTimeoutMs` (default 30 000, `0` disables) is closed
-and evicted. Connections the SERVER closes while pooled (LB idle timeouts,
-GOAWAY, FINs) are evicted the moment the transport reports the close, and the
-evicted connection is closed with them. Dropping the entry alone would leave
-the connection pinned by the event bus even though the pool can no longer
-reach it. A request that would otherwise take an already-dead connection
-redials transparently within the same request. Client-initiated closes
+Connections are pooled per origin (host:port) and reused across requests. An
+HTTP/1.1 connection is EXCLUSIVE while a request is in flight: a concurrent
+request to the same origin opens another connection rather than sharing the
+socket, so a response is never paired with the wrong request (Chromium does
+not pipeline HTTP/1.1; its concurrency comes from connections). HTTP/2
+sessions multiplex streams and stay shared. A connection unused for
+`idleTimeoutMs` (default 30 000, `0` disables) is closed and evicted.
+Connections the SERVER closes while pooled (LB idle timeouts, GOAWAY, FINs)
+are evicted the moment the transport reports the close, and the evicted
+connection is closed with them. Dropping the entry alone would leave the
+connection pinned by the event bus even though the pool can no longer reach
+it. A request that would otherwise take an already-dead connection redials
+transparently within the same request. Client-initiated closes
 (`client.close()`) and idle eviction are unaffected.
 
 Timeout and abort handling acts on the connection the failing request actually
