@@ -105,6 +105,58 @@ describe("fetch entrypoint — URL validation", () => {
     });
 });
 
+describe("fetch entrypoint — body on GET/HEAD (#113)", () => {
+    function countingFactory(): { factory: (host: string, port: number) => Transport; dials: () => number } {
+        let dials = 0;
+        return {
+            factory: () => {
+                dials += 1;
+                throw new Error("the client must not dial for a body-on-GET request");
+            },
+            dials: () => dials,
+        };
+    }
+
+    it("rejects a body on an explicit GET before any I/O", async () => {
+        const { factory, dials } = countingFactory();
+        const client = createClient({ events, tls: { certificateVerification: "none" }, transportFactory: factory });
+        try {
+            await expect(
+                client.fetch("http://example.com/", { method: "GET", body: "hello-get" }),
+            ).rejects.toMatchObject({ kind: "FetchError" });
+            expect(dials()).toBe(0);
+        } finally {
+            await client.close();
+        }
+    });
+
+    it("rejects a body when the method defaults to GET", async () => {
+        const { factory, dials } = countingFactory();
+        const client = createClient({ events, tls: { certificateVerification: "none" }, transportFactory: factory });
+        try {
+            await expect(client.fetch("http://example.com/", { body: "hello" })).rejects.toMatchObject({
+                kind: "FetchError",
+            });
+            expect(dials()).toBe(0);
+        } finally {
+            await client.close();
+        }
+    });
+
+    it("rejects a body on HEAD before any I/O", async () => {
+        const { factory, dials } = countingFactory();
+        const client = createClient({ events, tls: { certificateVerification: "none" }, transportFactory: factory });
+        try {
+            await expect(
+                client.fetch("http://example.com/", { method: "HEAD", body: "hello-head" }),
+            ).rejects.toMatchObject({ kind: "FetchError" });
+            expect(dials()).toBe(0);
+        } finally {
+            await client.close();
+        }
+    });
+});
+
 describe("fetch entrypoint — AbortSignal", () => {
     it("rejects immediately when the signal is already aborted", async () => {
         // The client checks `signal.aborted` before dispatching. A pre-aborted

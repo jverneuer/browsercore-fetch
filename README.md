@@ -131,14 +131,19 @@ try {
 
 ### Connection pooling
 
-Connections are pooled per origin (host:port) and reused across requests. A
-connection unused for `idleTimeoutMs` (default 30 000, `0` disables) is closed
-and evicted. Connections the SERVER closes while pooled (LB idle timeouts,
-GOAWAY, FINs) are evicted the moment the transport reports the close, and the
-evicted connection is closed with them. Dropping the entry alone would leave
-the connection pinned by the event bus even though the pool can no longer
-reach it. A request that would otherwise take an already-dead connection
-redials transparently within the same request. Client-initiated closes
+Connections are pooled per origin (host:port) and reused across requests. An
+HTTP/1.1 connection is EXCLUSIVE while a request is in flight: a concurrent
+request to the same origin opens another connection rather than sharing the
+socket, so a response is never paired with the wrong request (Chromium does
+not pipeline HTTP/1.1; its concurrency comes from connections). HTTP/2
+sessions multiplex streams and stay shared. A connection unused for
+`idleTimeoutMs` (default 30 000, `0` disables) is closed and evicted.
+Connections the SERVER closes while pooled (LB idle timeouts, GOAWAY, FINs)
+are evicted the moment the transport reports the close, and the evicted
+connection is closed with them. Dropping the entry alone would leave the
+connection pinned by the event bus even though the pool can no longer reach
+it. A request that would otherwise take an already-dead connection redials
+transparently within the same request. Client-initiated closes
 (`client.close()`) and idle eviction are unaffected.
 
 Timeout and abort handling acts on the connection the failing request actually
@@ -146,6 +151,37 @@ used, never on the pool key: a request that force-closes its connection cannot
 touch a different connection that a concurrent request established for the
 same origin in the meantime (such a connection is handed to its caller without
 being pooled and is closed when the caller returns it).
+
+### Cookie jars
+
+A client sends and stores cookies through a `CookieJar`. Pass one with
+`createClient({ cookieJar })` or per request with
+`client.fetch(url, { cookieJar })`, or let the client create its own.
+`close()` releases the connection pool and leaves every jar — the caller's or
+the client-created one — untouched, so a session stored in a caller-supplied jar
+survives the client that filled it. The one-shot `fetch()` closes its internal
+client the same way and does not clear the jar either.
+
+### Redirects
+
+`follow` (the default) follows 301, 302, 303, 307 and 308 up to
+`maxRedirects`; `manual` returns the 3xx response; `error` raises
+`RedirectError`. Per the Fetch standard, a 301 or 302 rewrites a POST to a
+bodyless GET, a 303 rewrites every method except GET and HEAD the same way,
+and 307/308 preserve the method and body.
+
+### Request bodies
+
+A body on a GET or HEAD request is rejected with a typed `FetchError` before
+any I/O, matching the Fetch standard and Chromium's refusal to send one.
+
+### Errors
+
+Every failure is a typed `FetchError` subclass carrying `kind` for matching,
+plus `details` and `cause`, and — where the failing site knows them — `url`
+and `requestId`. `FetchTimeoutError` also carries `timeoutMs`; `RedirectError`
+carries `location` and the number of redirects followed (`redirectCount`);
+`ProtocolError` carries the ALPN `offeredProtocols` and `selectedProtocol`.
 
 ### Resending on a stale connection
 
@@ -480,8 +516,8 @@ HEADERS frames from the active browser profile:
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
 | `FetchError` | class | Base typed error (kind/details/cause) |
 | `FetchConfigError` | class | Invalid client configuration (e.g. a bad `trustAnchors` entry), raised at `createClient` |
-| `FetchTimeoutError` | class | Request exceeded timeout |
-| `RedirectError` | class | Redirect loop / limit exceeded |
+| `FetchTimeoutError` | class | Request exceeded timeout; carries `timeoutMs`, `url`, `requestId` |
+| `RedirectError` | class | Redirect loop / limit exceeded; carries `location` and the followed `redirectCount` |
 | `ProtocolError` | class | ALPN negotiation failure |
 | `FetchProxyError` | class | Proxy tunnel failure (wrapped proxy `kind` on `proxyKind`) |
 | `ProxyConfig` / `ProxyScheme` | type re-export | Proxy endpoint shape, canonical home `@browsercore/contracts` |

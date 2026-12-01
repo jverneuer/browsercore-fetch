@@ -5,7 +5,7 @@ import type { Transport, TransportId, TransportState } from "@browsercore/transp
 import { ChromeProfiles } from "@browsercore/profiles";
 import { createClient } from "../src/client.js";
 import { createCookieJar } from "@browsercore/cookies";
-import { RedirectError } from "../src/errors.js";
+import { FetchTimeoutError, RedirectError } from "../src/errors.js";
 import { stubEvents } from "./helpers/test-platform.js";
 
 // The transportFactory seam bypasses the real-TCP path, so only an event
@@ -381,6 +381,8 @@ describe("client — redirect policy: follow", () => {
             } catch (err) {
                 expect((err as RedirectError).message).toContain("redirect limit exceeded");
                 expect((err as RedirectError).message).toContain("2");
+                // Two redirects were followed before the limit fired (#117).
+                expect((err as RedirectError).redirectCount).toBe(2);
             }
         } finally {
             await client.close();
@@ -545,7 +547,77 @@ describe("client — 303 See Other body stripping", () => {
     });
 });
 
-describe("client — close drains the pool and clears the cookie jar", () => {
+// The Fetch standard's HTTP-redirect fetch rewrites 301/302 POST to a bodyless
+// GET (Chromium's ComputeMethodForRedirect does the same); 307/308 preserve
+// method and body, and 301/302 leave non-POST methods alone.
+describe("client — 301/302 redirect a POST to a bodyless GET (#114)", () => {
+    interface TargetHit {
+        readonly method: string;
+        readonly body: string;
+    }
+
+    function installRedirectBackend(): { factory: (host: string, port: number) => Transport; close: () => Promise<void>; hits: TargetHit[] } {
+        const hits: TargetHit[] = [];
+        const { factory, close } = installBackend((req) => {
+            if (req.url === "/target") {
+                hits.push({ method: req.method, body: new TextDecoder().decode(req.body) });
+                return { status: 200, statusText: "OK", body: "ok" };
+            }
+            const status = Number(req.url.slice(2));
+            return { status, statusText: "Redirect", headers: { location: "/target" }, body: "" };
+        });
+        return { factory, close, hits };
+    }
+
+    it("rewrites POST -> GET and drops the body on 301 and 302 only", async () => {
+        const { factory, close, hits } = installRedirectBackend();
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, events });
+        try {
+            for (const status of [301, 302, 303, 307, 308]) {
+                const response = await client.fetch(`http://example.com/r${status}`, {
+                    method: "POST",
+                    body: "p=1",
+                });
+                expect(response.status).toBe(200);
+            }
+            expect(hits).toEqual([
+                { method: "GET", body: "" },
+                { method: "GET", body: "" },
+                { method: "GET", body: "" },
+                { method: "POST", body: "p=1" },
+                { method: "POST", body: "p=1" },
+            ]);
+        } finally {
+            await client.close();
+            await close();
+        }
+    });
+
+    it("leaves a non-POST method and its body intact on 301/302", async () => {
+        const { factory, close, hits } = installRedirectBackend();
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, events });
+        try {
+            const response = await client.fetch("http://example.com/r301", {
+                method: "PUT",
+                body: "keep-me",
+            });
+            expect(response.status).toBe(200);
+            expect(hits).toEqual([{ method: "PUT", body: "keep-me" }]);
+        } finally {
+            await client.close();
+            await close();
+        }
+    });
+});
+
+/** Names of the cookies a jar holds for the fake origin, in store order. */
+function jarNames(jar: ReturnType<typeof createCookieJar>): string[] {
+    return jar
+        .getCookies({ hostname: "example.com", pathname: "/", protocol: "http:" })
+        .map((cookie) => cookie.name);
+}
+
+describe("client — close drains the pool and leaves the cookie jar untouched", () => {
     it("close() resolves after a request and a second fetch still works before close", async () => {
         const { factory, close } = installBackend(() => ({
             status: 200,
@@ -561,6 +633,33 @@ describe("client — close drains the pool and clears the cookie jar", () => {
             expect(b.status).toBe(200);
         } finally {
             await client.close();
+            await close();
+        }
+    });
+
+    it("close() does not clear a caller-provided jar (#110)", async () => {
+        const jar = createCookieJar();
+        const { factory, close } = installBackend(() => ({
+            status: 200,
+            statusText: "OK",
+            setCookie: ["sid=abc321; Path=/"],
+            body: "ok",
+        }));
+        const client = createClient({
+            tls: { certificateVerification: "none" },
+            transportFactory: factory,
+            events,
+            cookieJar: jar,
+        });
+        try {
+            const response = await client.fetch("http://example.com/");
+            expect(response.status).toBe(200);
+            expect(jarNames(jar)).toEqual(["sid"]);
+            await client.close();
+            // The jar belongs to the caller: closing the client releases the
+            // pool and must leave every stored cookie in place.
+            expect(jarNames(jar)).toEqual(["sid"]);
+        } finally {
             await close();
         }
     });
@@ -602,6 +701,26 @@ describe("client — settled guard branches", () => {
         const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, timeoutMs: 30, events });
         try {
             await expect(client.fetch("http://example.com/hang")).rejects.toThrow(/timed out/i);
+        } finally {
+            await client.close();
+            await close();
+        }
+    });
+
+    it("FetchTimeoutError carries the request URL and client id (#116)", async () => {
+        const { factory, close } = installBackend(() => undefined);
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, timeoutMs: 20, events });
+        try {
+            let caught: FetchTimeoutError | undefined;
+            try {
+                await client.fetch("http://example.com/slow");
+            } catch (err) {
+                caught = err as FetchTimeoutError;
+            }
+            expect(caught).toBeInstanceOf(FetchTimeoutError);
+            expect(caught?.timeoutMs).toBe(20);
+            expect(caught?.url).toBe("http://example.com/slow");
+            expect(caught?.requestId).toBe(client.id);
         } finally {
             await client.close();
             await close();

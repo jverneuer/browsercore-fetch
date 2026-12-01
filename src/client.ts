@@ -31,7 +31,7 @@ import type {
 } from "@browsercore/contracts";
 import { createCookieJar, CookieDomainError, type CookieJar } from "@browsercore/cookies";
 import { getProfile, type BrowserProfile } from "@browsercore/profiles";
-import { AbortError, FetchConfigError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
+import { AbortError, FetchConfigError, FetchError, FetchTimeoutError, RedirectError, ensureFetchError } from "./errors.js";
 import type { PrefacePingOptions } from "@browsercore/http2";
 import type { CertificatePolicy } from "@browsercore/tls";
 import { dispatchHttp1, dispatchHttp2, type PooledConnection } from "./dispatch.js";
@@ -263,7 +263,11 @@ export interface FetchClient {
      * {@link ProtocolError}, or the base {@link FetchError} on failure.
      */
     fetch(input: string, options?: FetchOptions): Promise<FetchResponse>;
-    /** Close all pooled connections. */
+    /**
+     * Close all pooled connections. Cookie jars are left untouched: a jar is
+     * either the caller's object or, when the client created it, unreferenced
+     * after close and collected normally.
+     */
     close(): Promise<void>;
 }
 
@@ -291,6 +295,28 @@ function resolveProxy(options: FetchOptions | undefined, defaults: FetchClientOp
 /** Resolve the effective timeout from options + client defaults. */
 function resolveTimeout(options: FetchOptions | undefined, defaults: FetchClientOptions | undefined): number {
     return options?.timeoutMs ?? defaults?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * Reject a body on GET or HEAD before any I/O.
+ *
+ * The Fetch standard's Request constructor throws a TypeError for it and
+ * Chromium refuses to send one ("Request with GET/HEAD method cannot have
+ * body."); a server that receives the bytes often answers 400, so writing
+ * them would not behave like the impersonated browser. Raised at the request
+ * boundary, ahead of URL parsing and long before a dial.
+ */
+function assertBodyAllowed(input: string, options: FetchOptions | undefined): void {
+    if (options?.body === undefined) {
+        return;
+    }
+    const method = options.method ?? "GET";
+    if (method === "GET" || method === "HEAD") {
+        throw new FetchError(`${method} requests cannot have a body`, {
+            url: input,
+            details: { method },
+        });
+    }
 }
 
 /**
@@ -938,7 +964,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                         // setTimeout — so a manual-advance test Clock fires it
                         // at an exact virtual instant.
                         const attemptTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
-                            finishWithError(new FetchTimeoutError(timeoutMs));
+                            finishWithError(new FetchTimeoutError(timeoutMs, { url: target, requestId: id }));
                         });
                         // Flipped the moment a response is received — the
                         // "no response received" half of Chromium's
@@ -1138,7 +1164,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                     const location = response.headers["location"];
                     throw new RedirectError(
                         `redirect limit exceeded (${policy.maxRedirects})`,
-                        location === undefined ? undefined : { location },
+                        location === undefined ? { redirectCount } : { location, redirectCount },
                     );
                 }
                 const location = response.headers["location"];
@@ -1146,11 +1172,16 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                     return response;
                 }
                 const nextUrl = resolveRedirectUrl(initialUrl, location);
-                // 303 See Other: convert to GET and strip the body unless the
-                // original method was HEAD or GET (RFC 7231 §6.4.4).
+                // Redirect method rewrite (Fetch standard, HTTP-redirect
+                // fetch; Chromium's ComputeMethodForRedirect): a 301 or 302
+                // rewrites POST to a bodyless GET, a 303 rewrites every method
+                // except GET/HEAD, and 307/308 preserve both method and body.
                 let nextOpts: FetchOptions | undefined = opts;
                 const prevMethod = opts?.method ?? "GET";
-                if (response.status === 303 && opts && !METHODS_PRESERVED_ON_303.has(prevMethod)) {
+                const rewritesToGet =
+                    (response.status === 303 && !METHODS_PRESERVED_ON_303.has(prevMethod)) ||
+                    ((response.status === 301 || response.status === 302) && prevMethod === "POST");
+                if (opts && rewritesToGet) {
                     const { body: _body, ...rest } = opts;
                     nextOpts = { ...rest, method: "GET" };
                 }
@@ -1166,13 +1197,16 @@ export function createClient(options?: FetchClientOptions): FetchClient {
     return {
         id,
         async fetch(input: string, opts?: FetchOptions): Promise<FetchResponse> {
+            assertBodyAllowed(input, opts);
             const url = parseUrl(input);
             const response = await dispatch(url, opts);
             return followRedirects(url, response, opts, 0);
         },
         async close(): Promise<void> {
+            // The jar is either the caller's object or one this client created
+            // and nothing references afterwards; clearing it would mutate state
+            // the caller may still be using (#110).
             await pool.drain();
-            defaultJar.clear();
         },
     };
 }
