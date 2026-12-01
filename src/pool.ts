@@ -665,6 +665,12 @@ export function createPool(
                 proxy,
                 (transport) => {
                     opened = transport;
+                    // The abort may have landed while DNS/connect was still
+                    // pending; a transport that appears afterwards belongs to
+                    // an aborted dial and must not be established on.
+                    if (aborted) {
+                        void transport.close();
+                    }
                 },
                 // Only a dial the caller can cancel needs the raw-socket
                 // handle: the capture wraps the injected Net, and callers
@@ -674,6 +680,19 @@ export function createPool(
                     ? undefined
                     : (rawSocket) => {
                           socket = rawSocket;
+                          // Same late-arrival race for the socket: tear it
+                          // down once the LOCAL TCP handshake settles. It is
+                          // usually still connecting here (an abort during
+                          // DNS), and destroying a connecting socket leaves
+                          // the peer with a vanished SYN; after `connect` the
+                          // peer sees the connection end instead. A connect
+                          // that never completes is bounded by the transport's
+                          // own connect deadline.
+                          if (aborted) {
+                              rawSocket.once("connect", () => {
+                                  rawSocket.destroy();
+                              });
+                          }
                       },
             );
             if (aborted) {

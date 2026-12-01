@@ -140,4 +140,33 @@ describe("h2 request header order — chrome-140 vs the chrome-136 capture", () 
             await client.close();
         }
     });
+
+    it("the connection-specific strip is case-insensitive: capitalized caller fields never reach the h2 wire", async () => {
+        installH2Backend();
+        const client = createClient({ platform: createTestPlatform(), profile: "chrome-140" });
+        try {
+            const resp = await client.fetch("https://example.com/order", {
+                headers: {
+                    Connection: "keep-alive",
+                    "Proxy-Connection": "keep-alive",
+                    "Keep-Alive": "timeout=5",
+                    "Transfer-Encoding": "chunked",
+                    Upgrade: "h2c",
+                    Host: "evil.example",
+                },
+            });
+            expect(resp.status).toBe(200);
+            const headers = capturedRequests[0];
+            const names = headers ? [...headers.keys()] : [];
+            // None of the six may appear under any casing; `:authority` still
+            // carries the URL host, never the caller's capitalized Host.
+            expect(names).toEqual([...CHROME140_CAPTURE_ORDER]);
+            for (const forbidden of ["connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade", "host"]) {
+                expect(names).not.toContain(forbidden);
+            }
+            expect(headers?.get(":authority")).toBe("example.com");
+        } finally {
+            await client.close();
+        }
+    });
 });

@@ -278,16 +278,16 @@ export async function dispatchHttp2(
     // RFC 9113 §8.3.6: `:authority` REPLACES the http/1.1 `host` header — no
     // browser sends `host` over h2, and nginx-based edges deterministically 400
     // a regular `host` header on an h2 request (live-confirmed WAF trigger).
-    // buildHeaders adds `host` for the http/1.1 path (where it is required);
-    // this is the single place it is stripped for the h2 wire. Applies even to
-    // a caller-supplied `host` — the spec forbids the header on this protocol,
-    // not just our auto-generated copy of it.
-    wireHeaders.delete("host");
-    // RFC 9113 §8.2.2: connection-specific fields are forbidden on HTTP/2
-    // (the same correction as `host` above). buildHeaders adds the profile's
-    // `connection` for the HTTP/1.1 wire; it must never reach a HEADERS frame.
-    for (const name of H2_FORBIDDEN_HEADER_FIELDS) {
-        wireHeaders.delete(name);
+    // RFC 9113 §8.2.2 likewise forbids connection-specific fields (the profile
+    // adds `connection` for the HTTP/1.1 wire). Both drops match
+    // case-insensitively: the map keeps each field's own casing (the profile
+    // writes lowercase, a caller may write `Connection`), and the h2 encoder
+    // would send any survivor under its lowercased name.
+    for (const name of wireHeaders.keys()) {
+        const lower = name.toLowerCase();
+        if (lower === "host" || H2_FORBIDDEN_HEADER_FIELDS.has(lower)) {
+            wireHeaders.delete(name);
+        }
     }
     // The profile's h2-only default headers (`priority: u=0, i` on chrome-140,
     // `te: trailers` on firefox-135) are applied HERE, next to the host

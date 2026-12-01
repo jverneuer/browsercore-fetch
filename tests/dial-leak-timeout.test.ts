@@ -89,16 +89,35 @@ async function waitFor(predicate: () => boolean, what: string, timeoutMs = 2_000
 }
 
 /** A client aimed at the silent TLS peer. */
-function makeClient(timeoutMs: number): ReturnType<typeof createClient> {
+function makeClient(timeoutMs: number, dns: DnsResolver = loopbackDns): ReturnType<typeof createClient> {
     return createClient({
         net: nodeNet,
-        dns: loopbackDns,
+        dns,
         events: stubEvents(),
         crypto: createNodeCryptoProvider(),
         compression,
         tls: { certificateVerification: "none" },
         timeoutMs,
     });
+}
+
+/**
+ * Resolver stub that answers loopback only after `delayMs`, so a test can
+ * settle the request (timeout or close) while DNS/connect is still pending
+ * and then watch what happens to the socket that appears afterwards.
+ */
+function slowDns(delayMs: number): { readonly dns: DnsResolver; readonly lookups: () => number } {
+    let lookups = 0;
+    return {
+        dns: {
+            lookup: async () => {
+                lookups += 1;
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+                return [{ address: "127.0.0.1", family: 4 as const }];
+            },
+        },
+        lookups: () => lookups,
+    };
 }
 
 describe("in-flight dial teardown (#111)", () => {
@@ -134,6 +153,44 @@ describe("in-flight dial teardown (#111)", () => {
         await client.close();
         await bounded(serverCloses.get(accepted[1] as NetSocket) as Promise<void>, "server-side socket close");
         // The request whose dial was aborted cannot complete.
+        const failure: unknown = await pending;
+        expect(failure).toBeInstanceOf(FetchError);
+    });
+
+    it("a timeout during DNS resolution still destroys the socket that appears later", async () => {
+        const { dns } = slowDns(250);
+        const client = makeClient(20, dns);
+        const index = accepted.length;
+        let failure: unknown;
+        try {
+            await client.fetch(`https://delayed-timeout.test:${port}/`);
+        } catch (err) {
+            failure = err;
+        }
+        expect(failure).toBeInstanceOf(FetchTimeoutError);
+        expect((failure as FetchTimeoutError).timeoutMs).toBe(20);
+        // The abort lands while DNS is pending; once the resolver answers and
+        // the raw socket exists, the aborted dial must destroy it.
+        await waitFor(() => accepted.length > index, "server-side accept");
+        await bounded(serverCloses.get(accepted[index] as NetSocket) as Promise<void>, "server-side socket close");
+        await client.close();
+        expect(clientSockets.every((socket) => socket.destroyed)).toBe(true);
+    });
+
+    it("client.close() during DNS resolution destroys the socket that appears later", async () => {
+        const { dns, lookups } = slowDns(250);
+        const client = makeClient(30_000, dns);
+        const index = accepted.length;
+        const pending = client.fetch(`https://delayed-close.test:${port}/`).then(
+            () => undefined,
+            (err: unknown) => err,
+        );
+        // The dial strategy consults the resolver for both families up
+        // front, so any positive count means DNS is still pending.
+        await waitFor(() => lookups() >= 1, "resolver invoked");
+        await client.close();
+        await waitFor(() => accepted.length > index, "server-side accept");
+        await bounded(serverCloses.get(accepted[index] as NetSocket) as Promise<void>, "server-side socket close");
         const failure: unknown = await pending;
         expect(failure).toBeInstanceOf(FetchError);
     });

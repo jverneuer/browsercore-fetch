@@ -149,8 +149,10 @@ transparently within the same request. Client-initiated closes
 `close()` also aborts dials still in flight. A TCP/TLS establishment that has
 not resolved yet is tracked by the pool separately from its stored entries:
 the request's own timeout destroys the socket of the dial it started, and
-`drain()` tears down every dial still pending. A slow or silent TLS peer
-therefore cannot leak a client socket for the life of the process.
+`drain()` tears down every dial still pending — including a dial aborted
+while its DNS/connect is still pending, whose socket is destroyed as soon as
+it appears. A slow or silent TLS peer therefore cannot leak a client socket
+for the life of the process.
 
 Timeout and abort handling acts on the connection the failing request actually
 used, never on the pool key: a request that force-closes its connection cannot
