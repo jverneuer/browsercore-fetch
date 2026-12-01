@@ -56,6 +56,7 @@ import type {
     Net,
     ProfileId,
     ProxyConfig,
+    Socket,
 } from "@browsercore/contracts";
 import type { BrowserProfile } from "@browsercore/profiles";
 import { assertNever } from "./utils.js";
@@ -189,8 +190,15 @@ export interface ConnectionPool {
      * connection established concurrently, the fresh dial is returned to the
      * caller WITHOUT being pooled (a one-shot: `release`/`teardown` retire
      * it) so the occupied entry is never overwritten.
+     *
+     * `signal` aborts THIS dial (#111): an establishment still in flight when
+     * the request times out or aborts is destroyed rather than left running
+     * unattended (`pooledRef` exists only after the take resolves, so the
+     * timeout path otherwise had nothing to tear down). The abort destroys the
+     * dial's raw socket as soon as one exists; if the handshake completed
+     * first, the fresh connection is retired instead of stored.
      */
-    getConnection(url: ParsedUrl, profileId: ProfileId | undefined, proxy?: ProxyConfig): Promise<PooledConnection>;
+    getConnection(url: ParsedUrl, profileId: ProfileId | undefined, proxy?: ProxyConfig, signal?: AbortSignal): Promise<PooledConnection>;
     /**
      * Return a borrowed connection to the pool. When the connection is still
      * the pooled entry for its key, its idle timer restarts; when it is not
@@ -262,6 +270,49 @@ async function establishOverTransport<T>(transport: Transport, establish: () => 
 }
 
 /**
+ * One in-flight establishment (#111).
+ *
+ * A dial that has not resolved yet is in NO pool map — an entry is stored only
+ * after the handshake completes — so without this tracking a request that
+ * times out (or aborts, or a client that closes) while its dial is pending has
+ * nothing to tear down: the socket stays open for the life of the process.
+ * `abort()` destroys the dial's raw socket as soon as one exists (a graceful
+ * transport close is the fallback when only a test-seam transport does),
+ * which unblocks the pending handshake; if the handshake completed first, the
+ * caller retires the fresh connection instead of storing it.
+ */
+interface PendingDial {
+    abort(): void;
+}
+
+/**
+ * Wrap the injected Net so every dial records the raw {@link Socket} it opens
+ * (#111).
+ *
+ * The contract's `close()` is a GRACEFUL half-close (`socket.end()`), which a
+ * silent or blackholed TLS peer never answers — the client socket would stay
+ * half-open for the life of the process. A pending dial therefore needs the
+ * raw socket handle to destroy it; this wrapper hands it to the dial's owner
+ * as soon as the transport layer opens it, without any protocol code reaching
+ * past the injected adapter.
+ */
+function captureSockets(
+    net: Net | undefined,
+    onSocket: ((socket: Socket) => void) | undefined,
+): Net | undefined {
+    if (net === undefined || onSocket === undefined) {
+        return net;
+    }
+    return {
+        connect(connectOptions) {
+            const socket = net.connect(connectOptions);
+            onSocket(socket);
+            return socket;
+        },
+    };
+}
+
+/**
  * Create a {@link ConnectionPool}. `lookupProfile` is injected so the pool stays
  * decoupled from the profiles package's import path.
  */
@@ -271,6 +322,10 @@ export function createPool(
     fallbackProfile: BrowserProfile,
 ): ConnectionPool {
     const pool = new Map<PoolKey, PooledConnection>();
+    // Establishments that have not resolved yet (TCP/TLS/proxy handshakes in
+    // flight). They are reachable nowhere else until stored, so a timeout,
+    // abort or drain must find them here (#111).
+    const pendingDials = new Set<PendingDial>();
     // Idle-eviction timer handles, keyed by pool key. Opaque Clock tokens —
     // never NodeJS.Timeout (audit #6: the pool's timers arm on the injected
     // canonical Clock, so the handle type is whatever that Clock hands back).
@@ -452,8 +507,25 @@ export function createPool(
      *   (TLS end-to-end with the origin for `https:`, plaintext HTTP/1.1
      *   inside the tunnel for `http:`).
      */
-    async function establishAndStore(url: ParsedUrl, profile: BrowserProfile, proxy: ProxyConfig | undefined): Promise<PooledConnection> {
+    async function establishAndStore(
+        url: ParsedUrl,
+        profile: BrowserProfile,
+        proxy: ProxyConfig | undefined,
+        /**
+         * Notified with the raw transport the moment it exists, so an in-flight
+         * dial's owner can destroy it while the handshake is still pending
+         * (#111). Optional: direct callers that never cancel skip the call.
+         */
+        onTransport?: (transport: Transport) => void,
+        /**
+         * Notified with each raw socket the dial opens, so an in-flight dial's
+         * owner can DESTROY it (#111): `close()` alone is a graceful half-close
+         * a silent peer never answers. Optional like `onTransport`.
+         */
+        onSocket?: (socket: Socket) => void,
+    ): Promise<PooledConnection> {
         const key = poolKey(url, proxy);
+        const dialNet = captureSockets(options.net, onSocket);
         let transport: Transport;
         let pooled: PooledConnection;
         if (options.transportFactory !== undefined) {
@@ -473,6 +545,7 @@ export function createPool(
                 // real path would apply; anything else propagates unchanged.
                 throw wrapProxyError(err);
             }
+            onTransport?.(transport);
             pooled = await establishOverTransport(transport, () => establishHttp1OverTransport(transport, options.compression));
         } else if (proxy === undefined) {
             // establishConnection applies the profile's HTTP/2 settings to the
@@ -484,8 +557,9 @@ export function createPool(
                 ? // Plain HTTP (#78) dials on a PRIVATE event bus — see
                   // openPlainTcpTransport. net/dns validation error paths are
                   // identical to the shared-bus dial below.
-                  await openPlainTcpTransport(url, options.net, options.dns)
-                : await openTcpTransport(url, options.net, options.dns, options.events);
+                  await openPlainTcpTransport(url, dialNet, options.dns)
+                : await openTcpTransport(url, dialNet, options.dns, options.events);
+            onTransport?.(transport);
             if (url.scheme === "http") {
                 // Plain HTTP (#78): the dialed bytes ARE the application
                 // stream — hand the transport directly to the HTTP/1.1 layer.
@@ -516,7 +590,8 @@ export function createPool(
             // openProxiedTransport throws a clear error when the net adapter
             // is missing and wraps proxy-handshake failures, so let it run
             // before the crypto guard to preserve those error paths.
-            transport = await openProxiedTransport(url, proxy, options.net, options.dns);
+            transport = await openProxiedTransport(url, proxy, dialNet, options.dns);
+            onTransport?.(transport);
             if (url.scheme === "http") {
                 // Tunneled plain HTTP (#78): the CONNECT/SOCKS tunnel is
                 // established first (proxy identity keys the pool entry as
@@ -543,8 +618,107 @@ export function createPool(
         return pooled;
     }
 
+    /**
+     * Establish a connection while tracking its dial until it resolves (#111).
+     *
+     * The pending-dial set is the only reference to an establishment that has
+     * not stored an entry yet. `signal` aborts THIS dial when its request times
+     * out or aborts; `drain()` aborts whatever is still pending. Aborting
+     * destroys the captured raw socket as soon as one exists, which unblocks
+     * the handshake; if the handshake completed first, the fresh connection is
+     * retired instead of stored so it can never be handed to the dead caller.
+     */
+    async function establishTracked(
+        url: ParsedUrl,
+        profile: BrowserProfile,
+        proxy: ProxyConfig | undefined,
+        signal: AbortSignal | undefined,
+    ): Promise<PooledConnection> {
+        const key = poolKey(url, proxy);
+        let opened: Transport | undefined;
+        let socket: Socket | undefined;
+        let aborted = false;
+        const pending: PendingDial = {
+            abort: (): void => {
+                aborted = true;
+                if (socket !== undefined) {
+                    // Forceful, not a graceful half-close: a silent or
+                    // blackholed TLS peer never answers `end()`, and this
+                    // socket must not outlive the request (#111).
+                    socket.destroy();
+                } else if (opened !== undefined) {
+                    // Test-seam transports have no raw socket; their close is
+                    // the only teardown available.
+                    void opened.close();
+                }
+            },
+        };
+        pendingDials.add(pending);
+        const onAbort = (): void => {
+            pending.abort();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+            const pooled = await establishAndStore(
+                url,
+                profile,
+                proxy,
+                (transport) => {
+                    opened = transport;
+                    // The abort may have landed while DNS/connect was still
+                    // pending; a transport that appears afterwards belongs to
+                    // an aborted dial and must not be established on.
+                    if (aborted) {
+                        void transport.close();
+                    }
+                },
+                // Only a dial the caller can cancel needs the raw-socket
+                // handle: the capture wraps the injected Net, and callers
+                // without a cancellation signal keep the exact adapter they
+                // passed (its identity is part of the plumbing contract).
+                signal === undefined
+                    ? undefined
+                    : (rawSocket) => {
+                          socket = rawSocket;
+                          // Same late-arrival race for the socket: tear it
+                          // down once the LOCAL TCP handshake settles. It is
+                          // usually still connecting here (an abort during
+                          // DNS), and destroying a connecting socket leaves
+                          // the peer with a vanished SYN; after `connect` the
+                          // peer sees the connection end instead. A connect
+                          // that never completes is bounded by the transport's
+                          // own connect deadline.
+                          if (aborted) {
+                              rawSocket.once("connect", () => {
+                                  rawSocket.destroy();
+                              });
+                          }
+                      },
+            );
+            if (aborted) {
+                // The establishment won the race against its own abort and
+                // stored an entry; a drained/timed-out dial must not leave
+                // that connection reachable in the pool.
+                if (pool.get(key) === pooled) {
+                    clearIdleTimer(key);
+                    pool.delete(key);
+                }
+                retireUnpooled(pooled);
+                throw new FetchError("connection dial aborted", { details: { reason: "dial-aborted" } });
+            }
+            // A freshly dialed connection goes straight to its caller: mark it
+            // in flight so a concurrent HTTP/1.1 take cannot share the socket
+            // before the first request finishes.
+            pooled.inFlight = true;
+            return pooled;
+        } finally {
+            signal?.removeEventListener("abort", onAbort);
+            pendingDials.delete(pending);
+        }
+    }
+
     return {
-        async getConnection(url, profileId, proxy): Promise<PooledConnection> {
+        getConnection(url, profileId, proxy, signal): Promise<PooledConnection> {
             const key = poolKey(url, proxy);
             const existing = pool.get(key);
             if (existing !== undefined) {
@@ -578,7 +752,7 @@ export function createPool(
                         // it, so the dispatch loop can tell the two apart.
                         existing.reused = true;
                         existing.inFlight = true;
-                        return existing;
+                        return Promise.resolve(existing);
                     }
                 } else {
                     // Dead entry: the server closed the connection between release
@@ -591,12 +765,7 @@ export function createPool(
                 }
             }
             const profile = profileId === undefined ? fallbackProfile : (lookupProfile(profileId) ?? fallbackProfile);
-            const pooled = await establishAndStore(url, profile, proxy);
-            // A freshly dialed connection goes straight to its caller: mark it
-            // in flight so a concurrent HTTP/1.1 take cannot share the socket
-            // before the first request finishes.
-            pooled.inFlight = true;
-            return pooled;
+            return establishTracked(url, profile, proxy, signal);
         },
         release(url: ParsedUrl, proxy: ProxyConfig | undefined, pooled: PooledConnection): void {
             const key = poolKey(url, proxy);
@@ -626,6 +795,13 @@ export function createPool(
                 clock.clearTimeout(timer);
             }
             idleTimers.clear();
+            // Dials still in flight are in no map; destroy their sockets too,
+            // or a close() would leave every pending handshake running (#111).
+            const inFlight = Array.from(pendingDials);
+            pendingDials.clear();
+            for (const dial of inFlight) {
+                dial.abort();
+            }
             await Promise.all(entries.map(([, pooled]) => closePooled(pooled)));
         },
     };

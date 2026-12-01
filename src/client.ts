@@ -393,6 +393,56 @@ const TLS_POLICY_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Every field `CertificatePolicy` declares, in declaration order — the
+ * accepted key set @browsercore/tls 0.6.0 validates at `connectTls` entry (its
+ * module-private `CERTIFICATE_POLICY_KEYS`, mirrored here; the type is erased,
+ * so the list cannot be derived at runtime and is kept identical by hand).
+ * fetch validates the same set ONE layer earlier, at `createClient`, so a
+ * misspelled sub-policy key fails at the call site instead of being silently
+ * dropped while verification falls back to another anchor source (#100).
+ */
+const CERTIFICATE_POLICY_KEYS: readonly string[] = [
+    "trustAnchors",
+    "verifyHostname",
+    "allowCommonNameFallback",
+    "validityToleranceSeconds",
+    "allowUntrustedRoot",
+    "allowSelfSigned",
+    "allowSha1Signatures",
+    "minimumRsaKeyBits",
+    "enforceNameConstraints",
+    "enforceServerAuthEku",
+    "enforceCriticalExtensions",
+    "requireSct",
+    "maxIntermediates",
+];
+
+/**
+ * Reject a key inside `tls.certificatePolicy` that `CertificatePolicy` does
+ * not declare, naming EVERY unknown key plus the valid spellings.
+ *
+ * A silently dropped key is indistinguishable from a recognized one that
+ * happens to have no effect: a typo'd `trustAnchorzzz` would otherwise leave
+ * the pinned anchors missing and verification running against an unintended
+ * source. Raised at `createClient`, before any I/O.
+ */
+function assertKnownCertificatePolicyKeys(policy: CertificatePolicy | null | undefined): void {
+    if (policy === undefined || policy === null) {
+        return;
+    }
+    const known = new Set(CERTIFICATE_POLICY_KEYS);
+    const unknown = Object.keys(policy).filter((key) => !known.has(key));
+    if (unknown.length === 0) {
+        return;
+    }
+    throw new FetchConfigError(
+        `unknown tls.certificatePolicy ${unknown.length === 1 ? "key" : "keys"} ` +
+            `${unknown.map((key) => `"${key}"`).join(", ")}; valid keys: ${CERTIFICATE_POLICY_KEYS.join(", ")}`,
+        { details: { keys: unknown } },
+    );
+}
+
+/**
  * Normalize the anchors INSIDE `tls.certificatePolicy` (the `"custom"` mode's
  * per-policy store) to the same validated + frozen copy the top-level anchor
  * options get, and hand back a FROZEN shallow copy of the policy itself:
@@ -440,7 +490,7 @@ interface ResolvedTlsPolicy {
  * Returns the resolved {@link ResolvedTlsPolicy}: the policy object the dial
  * layer spreads into the `connectTls` options (the caller's policy VERBATIM —
  * fetch adds no opinion of its own, every field and value survives the trip
- * unchanged) plus whether the caller's `tls` surface owns anchors. Four
+ * unchanged) plus whether the caller's `tls` surface owns anchors. Five
  * boundary services are applied at this single choke point:
  * - key validation — a key outside the policy surface (in particular a
  *   fingerprint-owning one) raises {@link FetchConfigError} HERE, at the
@@ -449,6 +499,12 @@ interface ResolvedTlsPolicy {
  *   callers, and any object carrying tls's wider `TlsOptions` shape is
  *   structurally assignable to {@link TlsPolicy}. A `null` policy (a JS
  *   caller) behaves exactly like an absent option.
+ * - sub-policy key validation — a key inside `certificatePolicy` that
+ *   `CertificatePolicy` does not declare raises {@link FetchConfigError}
+ *   HERE too (#100), naming every unknown key; a misspelled field would
+ *   otherwise be dropped by the resolver and leave verification anchored to
+ *   an unintended source. The accepted list mirrors @browsercore/tls 0.6.0's
+ *   own check.
  * - mode defaulting — an ABSENT `certificateVerification` resolves to
  *   `"chrome"` and is passed EXPLICITLY, so fetch's behaviour never depends on
  *   how tls resolves an absent mode.
@@ -496,6 +552,10 @@ function resolveTlsPolicy(
             }
         }
     }
+    // The sub-policy's own key set: a misspelled field is rejected HERE, at
+    // the misconfiguration's call site, instead of being silently dropped on
+    // the way to tls (#100).
+    assertKnownCertificatePolicyKeys(surface?.certificatePolicy);
     const trustAnchors = surface === undefined ? undefined : resolveTrustAnchors(surface.trustAnchors, "tls.trustAnchors");
     const certificatePolicy = surface === undefined ? undefined : resolveCertificatePolicyAnchors(surface.certificatePolicy);
     const surfaceOwnsAnchors = certificatePolicy?.trustAnchors !== undefined || trustAnchors !== undefined;
@@ -640,15 +700,54 @@ function defaultProfile(): BrowserProfile {
 }
 
 /**
+ * Reorder an assembled request header map into the profile's declared
+ * serialization order (#112).
+ *
+ * Header order is a standard fingerprint signal: real Chrome sends Host first,
+ * then Connection, then the sec-ch-ua block; Firefox/Safari send their own
+ * sequences. Every name the profile's `http1.headerOrder` lists keeps its
+ * place (Host included), then every name the list does NOT name — caller
+ * extras, cookies, content-length — appends in its original insertion order.
+ * A profile with no declared order keeps the assembly order unchanged.
+ */
+function orderHeadersPerProfile(
+    headers: Map<string, string>,
+    profile: BrowserProfile | undefined,
+): Map<string, string> {
+    const order = profile?.http1.headerOrder;
+    if (order === undefined || order.length === 0) {
+        return headers;
+    }
+    const ordered = new Map<string, string>();
+    for (const name of order) {
+        const value = headers.get(name);
+        if (value !== undefined) {
+            ordered.set(name, value);
+        }
+    }
+    for (const [name, value] of headers) {
+        if (!ordered.has(name)) {
+            ordered.set(name, value);
+        }
+    }
+    return ordered;
+}
+
+/**
  * Build the request header map from options + profile defaults.
  *
  * This assembly runs before the pooled connection exists, so the negotiated
  * protocol (ALPN result) is not yet known: only defaults that are correct on
  * BOTH wire protocols are applied here (the HTTP/1.1 profile defaults and
- * `accept-encoding`). The h2-only default headers (`priority: u=0, i` on
- * chrome-140 — headers real browsers never send over HTTP/1.1) are applied
- * later, in {@link dispatchHttp2}, exactly like the protocol-specific
- * corrections (e.g. stripping `host` over h2).
+ * `accept-encoding`), plus the profile's `Connection` value. The h2-only
+ * default headers (`priority: u=0, i` on chrome-140 — headers real browsers
+ * never send over HTTP/1.1) are applied later, in {@link dispatchHttp2},
+ * exactly like the protocol-specific corrections (stripping `host` and the
+ * other connection-specific fields over h2, RFC 9113 §8.2.2).
+ *
+ * Headers are serialized in the profile's `http1.headerOrder` (#112): the
+ * profile's own fields (defaults, generated Host and Connection, the
+ * accept-encoding default) in the declared sequence, then everything else.
  */
 function buildHeaders(
     url: ParsedUrl,
@@ -672,7 +771,12 @@ function buildHeaders(
             url.port === defaultPort(url.scheme) ? url.host : `${url.host}:${url.port}`,
         );
     }
-    return headers;
+    // The profile's Connection value (Chrome/Firefox/Safari all declare
+    // keep-alive). An explicit caller header wins, exactly like any default.
+    if (profile !== undefined && !headers.has("connection")) {
+        headers.set("connection", profile.http1.connection);
+    }
+    return orderHeadersPerProfile(headers, profile);
 }
 
 /** Apply cookie-jar cookies to the request headers. */
@@ -939,7 +1043,13 @@ export function createClient(options?: FetchClientOptions): FetchClient {
             return true;
         };
 
+        // The current attempt's in-flight dial, if it is still establishing
+        // (#111). `pooledRef` is assigned only after `pool.getConnection`
+        // resolves, so the timeout/abort paths must hold this handle to tear
+        // down a pending TLS handshake instead of leaving its socket running.
+        let activeDialAbort: AbortController | undefined;
         const onAbort = (): void => {
+            activeDialAbort?.abort();
             finishWithError(new AbortError("request aborted", { url: target }));
         };
         opts?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -963,7 +1073,13 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                         // Arms on the resolved Clock (audit #6) — never a bare
                         // setTimeout — so a manual-advance test Clock fires it
                         // at an exact virtual instant.
+                        const dialAbort = new AbortController();
+                        activeDialAbort = dialAbort;
                         const attemptTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
+                            // A dial still in flight is destroyed here, on the
+                            // timeout path itself (#111): it is not in the pool
+                            // and `pooledRef` does not exist yet.
+                            dialAbort.abort();
                             finishWithError(new FetchTimeoutError(timeoutMs, { url: target, requestId: id }));
                         });
                         // Flipped the moment a response is received — the
@@ -981,7 +1097,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                             // resend rule is inherently serial — Chromium's
                             // STATE_CREATE_STREAM loop is too).
                             // eslint-disable-next-line no-await-in-loop
-                            const pooled = await pool.getConnection(url, profileId, proxy);
+                            const pooled = await pool.getConnection(url, profileId, proxy, dialAbort.signal);
                             if (settled) {
                                 pool.release(url, proxy, pooled);
                                 return;

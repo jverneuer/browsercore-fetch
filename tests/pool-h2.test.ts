@@ -58,6 +58,8 @@ import { createPool } from "../src/pool.js";
 // eslint-disable-next-line import/first
 import { parseUrl } from "../src/url.js";
 // eslint-disable-next-line import/first
+import { FetchError } from "../src/errors.js";
+// eslint-disable-next-line import/first
 import {
     establishConnection,
     establishHttp1OverTransport,
@@ -65,6 +67,7 @@ import {
     openProxiedTransport,
     openTcpTransport,
 } from "../src/dispatch.js";
+import type { PooledConnection } from "../src/dispatch.js";
 import type { ParsedUrl } from "../src/types.js";
 import { stubEvents } from "./helpers/test-platform.js";
 import { pooledHttp1, pooledHttp2 } from "./helpers/test-conns.js";
@@ -414,5 +417,48 @@ describe("pool — proxied production path (real dial + TLS over the tunnel)", (
             mockOpenProxied.mockReset();
             mockSeamH1.mockReset();
         }
+    });
+});
+
+describe("pool — pending-dial teardown (#111)", () => {
+    it("drain() closes a still-establishing dial's transport and leaves no entry behind", async () => {
+        const stub = new StubTransport("pending-dial");
+        const closeSpy = vi.spyOn(stub, "close");
+        // Hold the protocol establishment so the dial is genuinely pending
+        // when drain() runs: the transport exists (opened) but the raw socket
+        // handle was never captured (no cancellation signal).
+        let releaseSeam: (value: PooledConnection) => void = () => {};
+        const seamGate = new Promise<PooledConnection>((resolve) => {
+            releaseSeam = resolve;
+        });
+        // A direct `http:` dial goes through openPlainTcpTransport, not
+        // openTcpTransport (the plaintext path owns a private event bus).
+        mockOpenPlain.mockReset().mockResolvedValueOnce(stub);
+        mockSeamH1.mockReset().mockReturnValueOnce(seamGate);
+        const net = { connect: vi.fn() } as never;
+        const dns = { lookup: vi.fn() } as never;
+        const pool = createPool({ events: stubEvents(), net, dns }, lookup, fallbackProfile());
+        const pending = pool.getConnection(url("http://example.com/"), undefined);
+        await vi.waitFor(() => expect(mockSeamH1).toHaveBeenCalledTimes(1));
+        await pool.drain();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        // Let the pending establishment resolve into its own abort.
+        releaseSeam(pooledHttp1("pending-dial-conn"));
+        let failure: unknown;
+        try {
+            await pending;
+        } catch (err) {
+            failure = err;
+        }
+        expect(failure).toBeInstanceOf(FetchError);
+        expect((failure as FetchError).details["reason"]).toBe("dial-aborted");
+        // The aborted dial's raced store must not leave an entry: a fresh take
+        // dials again instead of receiving the dead connection.
+        mockOpenPlain.mockResolvedValueOnce(new StubTransport("second"));
+        mockSeamH1.mockResolvedValueOnce(pooledHttp1("second-conn"));
+        const second = await pool.getConnection(url("http://example.com/"), undefined);
+        expect(second).toBeDefined();
+        expect(mockOpenPlain).toHaveBeenCalledTimes(2);
+        await pool.drain();
     });
 });

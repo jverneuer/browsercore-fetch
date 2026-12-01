@@ -21,7 +21,7 @@ import type {
     Transport,
 } from "@browsercore/contracts";
 import { connectViaProxy } from "@browsercore/proxy";
-import { connectTls } from "@browsercore/tls";
+import { connectTls, TlsHandshakeError, type TlsConnection } from "@browsercore/tls";
 import {
     connectHttp1,
     type HeaderCasing,
@@ -33,7 +33,7 @@ import {
 } from "@browsercore/http1";
 import { connectHttp2, type Http2Connection, type Http2Options, type OnResponseHeaders, type PrefacePingOptions } from "@browsercore/http2";
 import type { BrowserProfile } from "@browsercore/profiles";
-import { FetchError, wrapProxyError } from "./errors.js";
+import { FetchError, ProtocolError, wrapProxyError } from "./errors.js";
 import { InternalEventEmitter } from "./internal-emitter.js";
 import { proxyDialPlatform } from "./proxy.js";
 import {
@@ -46,6 +46,38 @@ import { adaptTlsToTransport } from "./tls-adapter.js";
 import { bodyKind, buildResponse, readContentEncoding } from "./response.js";
 import { defaultPort, originString, requestTarget } from "./url.js";
 import type { FetchResponse, ParsedUrl, TlsPolicy } from "./types.js";
+
+/**
+ * RFC 9113 §8.2.2 connection-specific header fields, forbidden on an HTTP/2
+ * request. `buildHeaders` adds the profile's `Connection` for the HTTP/1.1
+ * wire, and a caller may pass any of these explicitly; {@link dispatchHttp2}
+ * drops them (like `host`, which the protocol forbids outright).
+ */
+const H2_FORBIDDEN_HEADER_FIELDS: ReadonlySet<string> = new Set([
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+]);
+
+/**
+ * TLS alert description `no_application_protocol` (RFC 8446 §B.2): the server
+ * rejected the ClientHello because none of the offered ALPN protocols was
+ * acceptable. Distinct from every other handshake alert.
+ */
+const NO_APPLICATION_PROTOCOL_ALERT = 120;
+
+/**
+ * Whether a failed handshake is the server's ALPN rejection.
+ *
+ * @browsercore/tls carries the peer alert structurally on its typed
+ * {@link TlsHandshakeError.receivedAlert}; branching on the numeric
+ * description keeps this independent of the rendered message text.
+ */
+function isAlpnRejection(error: unknown): error is TlsHandshakeError {
+    return error instanceof TlsHandshakeError && error.receivedAlert?.description === NO_APPLICATION_PROTOCOL_ALERT;
+}
 
 /** Set of HTTP methods the fetch surface accepts (exhaustive over FetchMethod). */
 const FETCH_METHODS: ReadonlySet<string> = new Set([
@@ -246,11 +278,17 @@ export async function dispatchHttp2(
     // RFC 9113 §8.3.6: `:authority` REPLACES the http/1.1 `host` header — no
     // browser sends `host` over h2, and nginx-based edges deterministically 400
     // a regular `host` header on an h2 request (live-confirmed WAF trigger).
-    // buildHeaders adds `host` for the http/1.1 path (where it is required);
-    // this is the single place it is stripped for the h2 wire. Applies even to
-    // a caller-supplied `host` — the spec forbids the header on this protocol,
-    // not just our auto-generated copy of it.
-    wireHeaders.delete("host");
+    // RFC 9113 §8.2.2 likewise forbids connection-specific fields (the profile
+    // adds `connection` for the HTTP/1.1 wire). Both drops match
+    // case-insensitively: the map keeps each field's own casing (the profile
+    // writes lowercase, a caller may write `Connection`), and the h2 encoder
+    // would send any survivor under its lowercased name.
+    for (const name of wireHeaders.keys()) {
+        const lower = name.toLowerCase();
+        if (lower === "host" || H2_FORBIDDEN_HEADER_FIELDS.has(lower)) {
+            wireHeaders.delete(name);
+        }
+    }
     // The profile's h2-only default headers (`priority: u=0, i` on chrome-140,
     // `te: trailers` on firefox-135) are applied HERE, next to the host
     // correction — real browsers send them on every HTTP/2 request but never
@@ -332,7 +370,7 @@ export async function establishConnection(
     tlsPolicy?: TlsPolicy,
 ): Promise<PooledConnection> {
     const tlsConfig = profileToTlsConfig(profile, serverName);
-    const tls = await connectTls({
+    const tlsOptions = {
         transport,
         serverName,
         profile: tlsConfig,
@@ -365,7 +403,23 @@ export async function establishConnection(
                       ? {} : { certificatePolicy: tlsPolicy.certificatePolicy }),
                   ...(tlsPolicy.trustAnchors === undefined ? {} : { trustAnchors: tlsPolicy.trustAnchors }),
               }),
-    });
+    };
+    let tls: TlsConnection;
+    try {
+        tls = await connectTls(tlsOptions);
+    } catch (cause) {
+        // An ALPN mismatch is a protocol negotiation failure, not a generic
+        // connection error: surface fetch's typed ProtocolError with the
+        // offered list (#115). The TLS error stays on `cause`, so the alert
+        // detail remains reachable.
+        if (isAlpnRejection(cause)) {
+            throw new ProtocolError(
+                `ALPN negotiation failed: the server rejected the offered protocols [${tlsConfig.alpnProtocols.join(", ")}]`,
+                { offeredProtocols: [...tlsConfig.alpnProtocols], cause },
+            );
+        }
+        throw cause;
+    }
     const alpn = tls.alpnProtocol;
     // Adapt the TLS connection to the Transport interface for the HTTP layer.
     // The adapter owns a private event bus, so no EventProvider is threaded
