@@ -393,6 +393,56 @@ const TLS_POLICY_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Every field `CertificatePolicy` declares, in declaration order — the
+ * accepted key set @browsercore/tls 0.6.0 validates at `connectTls` entry (its
+ * module-private `CERTIFICATE_POLICY_KEYS`, mirrored here; the type is erased,
+ * so the list cannot be derived at runtime and is kept identical by hand).
+ * fetch validates the same set ONE layer earlier, at `createClient`, so a
+ * misspelled sub-policy key fails at the call site instead of being silently
+ * dropped while verification falls back to another anchor source (#100).
+ */
+const CERTIFICATE_POLICY_KEYS: readonly string[] = [
+    "trustAnchors",
+    "verifyHostname",
+    "allowCommonNameFallback",
+    "validityToleranceSeconds",
+    "allowUntrustedRoot",
+    "allowSelfSigned",
+    "allowSha1Signatures",
+    "minimumRsaKeyBits",
+    "enforceNameConstraints",
+    "enforceServerAuthEku",
+    "enforceCriticalExtensions",
+    "requireSct",
+    "maxIntermediates",
+];
+
+/**
+ * Reject a key inside `tls.certificatePolicy` that `CertificatePolicy` does
+ * not declare, naming EVERY unknown key plus the valid spellings.
+ *
+ * A silently dropped key is indistinguishable from a recognized one that
+ * happens to have no effect: a typo'd `trustAnchorzzz` would otherwise leave
+ * the pinned anchors missing and verification running against an unintended
+ * source. Raised at `createClient`, before any I/O.
+ */
+function assertKnownCertificatePolicyKeys(policy: CertificatePolicy | null | undefined): void {
+    if (policy === undefined || policy === null) {
+        return;
+    }
+    const known = new Set(CERTIFICATE_POLICY_KEYS);
+    const unknown = Object.keys(policy).filter((key) => !known.has(key));
+    if (unknown.length === 0) {
+        return;
+    }
+    throw new FetchConfigError(
+        `unknown tls.certificatePolicy ${unknown.length === 1 ? "key" : "keys"} ` +
+            `${unknown.map((key) => `"${key}"`).join(", ")}; valid keys: ${CERTIFICATE_POLICY_KEYS.join(", ")}`,
+        { details: { keys: unknown } },
+    );
+}
+
+/**
  * Normalize the anchors INSIDE `tls.certificatePolicy` (the `"custom"` mode's
  * per-policy store) to the same validated + frozen copy the top-level anchor
  * options get, and hand back a FROZEN shallow copy of the policy itself:
@@ -440,7 +490,7 @@ interface ResolvedTlsPolicy {
  * Returns the resolved {@link ResolvedTlsPolicy}: the policy object the dial
  * layer spreads into the `connectTls` options (the caller's policy VERBATIM —
  * fetch adds no opinion of its own, every field and value survives the trip
- * unchanged) plus whether the caller's `tls` surface owns anchors. Four
+ * unchanged) plus whether the caller's `tls` surface owns anchors. Five
  * boundary services are applied at this single choke point:
  * - key validation — a key outside the policy surface (in particular a
  *   fingerprint-owning one) raises {@link FetchConfigError} HERE, at the
@@ -449,6 +499,12 @@ interface ResolvedTlsPolicy {
  *   callers, and any object carrying tls's wider `TlsOptions` shape is
  *   structurally assignable to {@link TlsPolicy}. A `null` policy (a JS
  *   caller) behaves exactly like an absent option.
+ * - sub-policy key validation — a key inside `certificatePolicy` that
+ *   `CertificatePolicy` does not declare raises {@link FetchConfigError}
+ *   HERE too (#100), naming every unknown key; a misspelled field would
+ *   otherwise be dropped by the resolver and leave verification anchored to
+ *   an unintended source. The accepted list mirrors @browsercore/tls 0.6.0's
+ *   own check.
  * - mode defaulting — an ABSENT `certificateVerification` resolves to
  *   `"chrome"` and is passed EXPLICITLY, so fetch's behaviour never depends on
  *   how tls resolves an absent mode.
@@ -496,6 +552,10 @@ function resolveTlsPolicy(
             }
         }
     }
+    // The sub-policy's own key set: a misspelled field is rejected HERE, at
+    // the misconfiguration's call site, instead of being silently dropped on
+    // the way to tls (#100).
+    assertKnownCertificatePolicyKeys(surface?.certificatePolicy);
     const trustAnchors = surface === undefined ? undefined : resolveTrustAnchors(surface.trustAnchors, "tls.trustAnchors");
     const certificatePolicy = surface === undefined ? undefined : resolveCertificatePolicyAnchors(surface.certificatePolicy);
     const surfaceOwnsAnchors = certificatePolicy?.trustAnchors !== undefined || trustAnchors !== undefined;
