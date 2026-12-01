@@ -21,7 +21,7 @@ import type {
     Transport,
 } from "@browsercore/contracts";
 import { connectViaProxy } from "@browsercore/proxy";
-import { connectTls } from "@browsercore/tls";
+import { connectTls, TlsHandshakeError, type TlsConnection } from "@browsercore/tls";
 import {
     connectHttp1,
     type HeaderCasing,
@@ -33,7 +33,7 @@ import {
 } from "@browsercore/http1";
 import { connectHttp2, type Http2Connection, type Http2Options, type OnResponseHeaders, type PrefacePingOptions } from "@browsercore/http2";
 import type { BrowserProfile } from "@browsercore/profiles";
-import { FetchError, wrapProxyError } from "./errors.js";
+import { FetchError, ProtocolError, wrapProxyError } from "./errors.js";
 import { InternalEventEmitter } from "./internal-emitter.js";
 import { proxyDialPlatform } from "./proxy.js";
 import {
@@ -46,6 +46,24 @@ import { adaptTlsToTransport } from "./tls-adapter.js";
 import { bodyKind, buildResponse, readContentEncoding } from "./response.js";
 import { defaultPort, originString, requestTarget } from "./url.js";
 import type { FetchResponse, ParsedUrl, TlsPolicy } from "./types.js";
+
+/**
+ * TLS alert description `no_application_protocol` (RFC 8446 §B.2): the server
+ * rejected the ClientHello because none of the offered ALPN protocols was
+ * acceptable. Distinct from every other handshake alert.
+ */
+const NO_APPLICATION_PROTOCOL_ALERT = 120;
+
+/**
+ * Whether a failed handshake is the server's ALPN rejection.
+ *
+ * @browsercore/tls carries the peer alert structurally on its typed
+ * {@link TlsHandshakeError.receivedAlert}; branching on the numeric
+ * description keeps this independent of the rendered message text.
+ */
+function isAlpnRejection(error: unknown): error is TlsHandshakeError {
+    return error instanceof TlsHandshakeError && error.receivedAlert?.description === NO_APPLICATION_PROTOCOL_ALERT;
+}
 
 /** Set of HTTP methods the fetch surface accepts (exhaustive over FetchMethod). */
 const FETCH_METHODS: ReadonlySet<string> = new Set([
@@ -332,7 +350,7 @@ export async function establishConnection(
     tlsPolicy?: TlsPolicy,
 ): Promise<PooledConnection> {
     const tlsConfig = profileToTlsConfig(profile, serverName);
-    const tls = await connectTls({
+    const tlsOptions = {
         transport,
         serverName,
         profile: tlsConfig,
@@ -365,7 +383,23 @@ export async function establishConnection(
                       ? {} : { certificatePolicy: tlsPolicy.certificatePolicy }),
                   ...(tlsPolicy.trustAnchors === undefined ? {} : { trustAnchors: tlsPolicy.trustAnchors }),
               }),
-    });
+    };
+    let tls: TlsConnection;
+    try {
+        tls = await connectTls(tlsOptions);
+    } catch (cause) {
+        // An ALPN mismatch is a protocol negotiation failure, not a generic
+        // connection error: surface fetch's typed ProtocolError with the
+        // offered list (#115). The TLS error stays on `cause`, so the alert
+        // detail remains reachable.
+        if (isAlpnRejection(cause)) {
+            throw new ProtocolError(
+                `ALPN negotiation failed: the server rejected the offered protocols [${tlsConfig.alpnProtocols.join(", ")}]`,
+                { offeredProtocols: [...tlsConfig.alpnProtocols], cause },
+            );
+        }
+        throw cause;
+    }
     const alpn = tls.alpnProtocol;
     // Adapt the TLS connection to the Transport interface for the HTTP layer.
     // The adapter owns a private event bus, so no EventProvider is threaded
