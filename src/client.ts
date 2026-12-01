@@ -700,15 +700,54 @@ function defaultProfile(): BrowserProfile {
 }
 
 /**
+ * Reorder an assembled request header map into the profile's declared
+ * serialization order (#112).
+ *
+ * Header order is a standard fingerprint signal: real Chrome sends Host first,
+ * then Connection, then the sec-ch-ua block; Firefox/Safari send their own
+ * sequences. Every name the profile's `http1.headerOrder` lists keeps its
+ * place (Host included), then every name the list does NOT name — caller
+ * extras, cookies, content-length — appends in its original insertion order.
+ * A profile with no declared order keeps the assembly order unchanged.
+ */
+function orderHeadersPerProfile(
+    headers: Map<string, string>,
+    profile: BrowserProfile | undefined,
+): Map<string, string> {
+    const order = profile?.http1.headerOrder;
+    if (order === undefined || order.length === 0) {
+        return headers;
+    }
+    const ordered = new Map<string, string>();
+    for (const name of order) {
+        const value = headers.get(name);
+        if (value !== undefined) {
+            ordered.set(name, value);
+        }
+    }
+    for (const [name, value] of headers) {
+        if (!ordered.has(name)) {
+            ordered.set(name, value);
+        }
+    }
+    return ordered;
+}
+
+/**
  * Build the request header map from options + profile defaults.
  *
  * This assembly runs before the pooled connection exists, so the negotiated
  * protocol (ALPN result) is not yet known: only defaults that are correct on
  * BOTH wire protocols are applied here (the HTTP/1.1 profile defaults and
- * `accept-encoding`). The h2-only default headers (`priority: u=0, i` on
- * chrome-140 — headers real browsers never send over HTTP/1.1) are applied
- * later, in {@link dispatchHttp2}, exactly like the protocol-specific
- * corrections (e.g. stripping `host` over h2).
+ * `accept-encoding`), plus the profile's `Connection` value. The h2-only
+ * default headers (`priority: u=0, i` on chrome-140 — headers real browsers
+ * never send over HTTP/1.1) are applied later, in {@link dispatchHttp2},
+ * exactly like the protocol-specific corrections (stripping `host` and the
+ * other connection-specific fields over h2, RFC 9113 §8.2.2).
+ *
+ * Headers are serialized in the profile's `http1.headerOrder` (#112): the
+ * profile's own fields (defaults, generated Host and Connection, the
+ * accept-encoding default) in the declared sequence, then everything else.
  */
 function buildHeaders(
     url: ParsedUrl,
@@ -732,7 +771,12 @@ function buildHeaders(
             url.port === defaultPort(url.scheme) ? url.host : `${url.host}:${url.port}`,
         );
     }
-    return headers;
+    // The profile's Connection value (Chrome/Firefox/Safari all declare
+    // keep-alive). An explicit caller header wins, exactly like any default.
+    if (profile !== undefined && !headers.has("connection")) {
+        headers.set("connection", profile.http1.connection);
+    }
+    return orderHeadersPerProfile(headers, profile);
 }
 
 /** Apply cookie-jar cookies to the request headers. */

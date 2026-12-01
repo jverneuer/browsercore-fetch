@@ -48,6 +48,20 @@ import { defaultPort, originString, requestTarget } from "./url.js";
 import type { FetchResponse, ParsedUrl, TlsPolicy } from "./types.js";
 
 /**
+ * RFC 9113 §8.2.2 connection-specific header fields, forbidden on an HTTP/2
+ * request. `buildHeaders` adds the profile's `Connection` for the HTTP/1.1
+ * wire, and a caller may pass any of these explicitly; {@link dispatchHttp2}
+ * drops them (like `host`, which the protocol forbids outright).
+ */
+const H2_FORBIDDEN_HEADER_FIELDS: ReadonlySet<string> = new Set([
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+]);
+
+/**
  * TLS alert description `no_application_protocol` (RFC 8446 §B.2): the server
  * rejected the ClientHello because none of the offered ALPN protocols was
  * acceptable. Distinct from every other handshake alert.
@@ -269,6 +283,12 @@ export async function dispatchHttp2(
     // a caller-supplied `host` — the spec forbids the header on this protocol,
     // not just our auto-generated copy of it.
     wireHeaders.delete("host");
+    // RFC 9113 §8.2.2: connection-specific fields are forbidden on HTTP/2
+    // (the same correction as `host` above). buildHeaders adds the profile's
+    // `connection` for the HTTP/1.1 wire; it must never reach a HEADERS frame.
+    for (const name of H2_FORBIDDEN_HEADER_FIELDS) {
+        wireHeaders.delete(name);
+    }
     // The profile's h2-only default headers (`priority: u=0, i` on chrome-140,
     // `te: trailers` on firefox-135) are applied HERE, next to the host
     // correction — real browsers send them on every HTTP/2 request but never

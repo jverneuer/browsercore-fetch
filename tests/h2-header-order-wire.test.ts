@@ -16,9 +16,9 @@
  * the shared header assembly BEFORE caller headers (the appended tail
  * reorders), the h2 dial not receiving `headerOrder` at all
  * (accept-encoding/accept-language swap — the profile's http1 default order
- * in the header map has accept-language first), and `host`/`connection`
- * surviving into the derived order list (a caller-supplied `connection` is
- * reordered to the front instead of appending).
+ * in the header map has accept-language first), and connection-specific
+ * fields (`host`, `connection`) reaching an h2 HEADERS block at all — they
+ * are dropped per RFC 9113 §8.2.2, not reordered within the profiled block.
  */
 import { describe, expect, it, vi } from "vitest";
 import { createClient } from "../src/client.js";
@@ -121,7 +121,7 @@ describe("h2 request header order — chrome-140 vs the chrome-136 capture", () 
         }
     });
 
-    it("host and connection stay out of the order: a caller-supplied connection appends, it is not reordered into the profiled block", async () => {
+    it("connection-specific fields are stripped, not ordered: a caller-supplied connection never reaches the h2 wire", async () => {
         installH2Backend();
         const client = createClient({ platform: createTestPlatform(), profile: "chrome-140" });
         try {
@@ -130,14 +130,11 @@ describe("h2 request header order — chrome-140 vs the chrome-136 capture", () 
             });
             expect(resp.status).toBe(200);
             const headers = capturedRequests[0];
-            // `connection` is an HTTP/1.1 hop-by-hop header (`host` is folded
-            // into `:authority`): neither may order an h2 HEADERS block, so a
-            // caller-supplied `connection` appends after the profiled headers
-            // instead of taking the front position its http1.list slot would
-            // give it.
-            const expected = [...CHROME140_CAPTURE_ORDER.slice(0, -1), "connection", "priority"];
-            expect(headers ? [...headers.keys()] : []).toEqual(expected);
-            // The caller's host copy never survives the h2 wire either.
+            // RFC 9113 §8.2.2 forbids connection-specific fields on HTTP/2;
+            // `host` is folded into `:authority` and `connection` is dropped
+            // outright. The profiled order is untouched by either.
+            expect(headers ? [...headers.keys()] : []).toEqual([...CHROME140_CAPTURE_ORDER]);
+            expect(headers?.has("connection")).toBe(false);
             expect(headers?.has("host")).toBe(false);
         } finally {
             await client.close();
