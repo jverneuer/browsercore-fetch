@@ -98,7 +98,29 @@ describe("HTTP/1.1 header order — the profile's declared sequence on the wire 
             const last = captured[captured.length - 1];
             expect(last?.names).toEqual([...declaredOrder("chrome-140")]);
             // Chrome's wire casing is Title-Cased; the normalized names above
-            // already prove order, so assert the casing mode separately.
+            // already prove order, so assert the casing mode separately — and on
+            // MULTI-token names: Host/Connection are single tokens, so they come
+            // out identical under the old first-letter-only casing and cannot
+            // detect a regression to it (which is how http1 0.2.12 once failed to
+            // load at all; see #120).
+            const rawNames = last?.rawHeaders.filter((_, i) => i % 2 === 0) ?? [];
+            expect(rawNames).toEqual([
+                "Host",
+                "Connection",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "Upgrade-Insecure-Requests",
+                "User-Agent",
+                "Accept",
+                "Sec-Fetch-Site",
+                "Sec-Fetch-Mode",
+                "Sec-Fetch-User",
+                "Sec-Fetch-Dest",
+                "Accept-Encoding",
+                "Accept-Language",
+            ]);
+            // The two single-token fields keep their values pinned too.
             expect(last?.rawHeaders.slice(0, 4)).toEqual([
                 "Host",
                 `127.0.0.1:${port}`,
