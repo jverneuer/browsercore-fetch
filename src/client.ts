@@ -263,7 +263,11 @@ export interface FetchClient {
      * {@link ProtocolError}, or the base {@link FetchError} on failure.
      */
     fetch(input: string, options?: FetchOptions): Promise<FetchResponse>;
-    /** Close all pooled connections. */
+    /**
+     * Close all pooled connections. Cookie jars are left untouched: a jar is
+     * either the caller's object or, when the client created it, unreferenced
+     * after close and collected normally.
+     */
     close(): Promise<void>;
 }
 
@@ -1171,8 +1175,10 @@ export function createClient(options?: FetchClientOptions): FetchClient {
             return followRedirects(url, response, opts, 0);
         },
         async close(): Promise<void> {
+            // The jar is either the caller's object or one this client created
+            // and nothing references afterwards; clearing it would mutate state
+            // the caller may still be using (#110).
             await pool.drain();
-            defaultJar.clear();
         },
     };
 }

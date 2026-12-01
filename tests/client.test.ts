@@ -545,7 +545,14 @@ describe("client — 303 See Other body stripping", () => {
     });
 });
 
-describe("client — close drains the pool and clears the cookie jar", () => {
+/** Names of the cookies a jar holds for the fake origin, in store order. */
+function jarNames(jar: ReturnType<typeof createCookieJar>): string[] {
+    return jar
+        .getCookies({ hostname: "example.com", pathname: "/", protocol: "http:" })
+        .map((cookie) => cookie.name);
+}
+
+describe("client — close drains the pool and leaves the cookie jar untouched", () => {
     it("close() resolves after a request and a second fetch still works before close", async () => {
         const { factory, close } = installBackend(() => ({
             status: 200,
@@ -561,6 +568,33 @@ describe("client — close drains the pool and clears the cookie jar", () => {
             expect(b.status).toBe(200);
         } finally {
             await client.close();
+            await close();
+        }
+    });
+
+    it("close() does not clear a caller-provided jar (#110)", async () => {
+        const jar = createCookieJar();
+        const { factory, close } = installBackend(() => ({
+            status: 200,
+            statusText: "OK",
+            setCookie: ["sid=abc321; Path=/"],
+            body: "ok",
+        }));
+        const client = createClient({
+            tls: { certificateVerification: "none" },
+            transportFactory: factory,
+            events,
+            cookieJar: jar,
+        });
+        try {
+            const response = await client.fetch("http://example.com/");
+            expect(response.status).toBe(200);
+            expect(jarNames(jar)).toEqual(["sid"]);
+            await client.close();
+            // The jar belongs to the caller: closing the client releases the
+            // pool and must leave every stored cookie in place.
+            expect(jarNames(jar)).toEqual(["sid"]);
+        } finally {
             await close();
         }
     });

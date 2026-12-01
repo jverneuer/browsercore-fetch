@@ -152,6 +152,16 @@ touch a different connection that a concurrent request established for the
 same origin in the meantime (such a connection is handed to its caller without
 being pooled and is closed when the caller returns it).
 
+### Cookie jars
+
+A client sends and stores cookies through a `CookieJar`. Pass one with
+`createClient({ cookieJar })` or per request with
+`client.fetch(url, { cookieJar })`, or let the client create its own.
+`close()` releases the connection pool and leaves every jar — the caller's or
+the client-created one — untouched, so a session stored in a caller-supplied jar
+survives the client that filled it. The one-shot `fetch()` closes its internal
+client the same way and does not clear the jar either.
+
 ### Resending on a stale connection
 
 A request that fails on a REUSED keep-alive connection before ANY response
