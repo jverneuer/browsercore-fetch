@@ -964,7 +964,7 @@ export function createClient(options?: FetchClientOptions): FetchClient {
                         // setTimeout — so a manual-advance test Clock fires it
                         // at an exact virtual instant.
                         const attemptTimer: TimerHandle = resolvedClock.setTimeout(timeoutMs, () => {
-                            finishWithError(new FetchTimeoutError(timeoutMs));
+                            finishWithError(new FetchTimeoutError(timeoutMs, { url: target, requestId: id }));
                         });
                         // Flipped the moment a response is received — the
                         // "no response received" half of Chromium's

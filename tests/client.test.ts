@@ -5,7 +5,7 @@ import type { Transport, TransportId, TransportState } from "@browsercore/transp
 import { ChromeProfiles } from "@browsercore/profiles";
 import { createClient } from "../src/client.js";
 import { createCookieJar } from "@browsercore/cookies";
-import { RedirectError } from "../src/errors.js";
+import { FetchTimeoutError, RedirectError } from "../src/errors.js";
 import { stubEvents } from "./helpers/test-platform.js";
 
 // The transportFactory seam bypasses the real-TCP path, so only an event
@@ -699,6 +699,26 @@ describe("client — settled guard branches", () => {
         const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, timeoutMs: 30, events });
         try {
             await expect(client.fetch("http://example.com/hang")).rejects.toThrow(/timed out/i);
+        } finally {
+            await client.close();
+            await close();
+        }
+    });
+
+    it("FetchTimeoutError carries the request URL and client id (#116)", async () => {
+        const { factory, close } = installBackend(() => undefined);
+        const client = createClient({ tls: { certificateVerification: "none" }, transportFactory: factory, timeoutMs: 20, events });
+        try {
+            let caught: FetchTimeoutError | undefined;
+            try {
+                await client.fetch("http://example.com/slow");
+            } catch (err) {
+                caught = err as FetchTimeoutError;
+            }
+            expect(caught).toBeInstanceOf(FetchTimeoutError);
+            expect(caught?.timeoutMs).toBe(20);
+            expect(caught?.url).toBe("http://example.com/slow");
+            expect(caught?.requestId).toBe(client.id);
         } finally {
             await client.close();
             await close();

@@ -175,6 +175,13 @@ and 307/308 preserve the method and body.
 A body on a GET or HEAD request is rejected with a typed `FetchError` before
 any I/O, matching the Fetch standard and Chromium's refusal to send one.
 
+### Errors
+
+Every failure is a typed `FetchError` subclass carrying `kind` for matching,
+plus `details` and `cause`, and — where the failing site knows them — `url`
+and `requestId`. `FetchTimeoutError` also carries `timeoutMs`;
+`ProtocolError` carries the ALPN `offeredProtocols` and `selectedProtocol`.
+
 ### Resending on a stale connection
 
 A request that fails on a REUSED keep-alive connection before ANY response
@@ -508,8 +515,8 @@ HEADERS frames from the active browser profile:
 | `RedirectPolicy` | discriminated union | `{ kind: "follow" } \| { kind: "manual" } \| { kind: "error" }` |
 | `FetchError` | class | Base typed error (kind/details/cause) |
 | `FetchConfigError` | class | Invalid client configuration (e.g. a bad `trustAnchors` entry), raised at `createClient` |
-| `FetchTimeoutError` | class | Request exceeded timeout |
-| `RedirectError` | class | Redirect loop / limit exceeded |
+| `FetchTimeoutError` | class | Request exceeded timeout; carries `timeoutMs`, `url`, `requestId` |
+| `RedirectError` | class | Redirect loop / limit exceeded; carries `location` |
 | `ProtocolError` | class | ALPN negotiation failure |
 | `FetchProxyError` | class | Proxy tunnel failure (wrapped proxy `kind` on `proxyKind`) |
 | `ProxyConfig` / `ProxyScheme` | type re-export | Proxy endpoint shape, canonical home `@browsercore/contracts` |
