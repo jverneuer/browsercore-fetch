@@ -132,6 +132,45 @@ describe("HTTP/1.1 header order — the profile's declared sequence on the wire 
         }
     });
 
+    it("chrome-158 sends exactly its headerOrder, Title-Cased, with Connection: keep-alive", async () => {
+        // Same shape as the chrome-140 row above: the profile's declared order
+        // is the wire order, normalized here for case-insensitive comparison.
+        // chrome-158's http1 order is the same Chrome block (host, connection,
+        // sec-ch-ua, … accept-language).
+        const client = makeClient("chrome-158");
+        try {
+            const response = await client.fetch(`http://127.0.0.1:${port}/`);
+            expect(response.status).toBe(200);
+            const last = captured[captured.length - 1];
+            expect(last?.names).toEqual([...declaredOrder("chrome-158")]);
+            const rawNames = last?.rawHeaders.filter((_, i) => i % 2 === 0) ?? [];
+            expect(rawNames).toEqual([
+                "Host",
+                "Connection",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "Upgrade-Insecure-Requests",
+                "User-Agent",
+                "Accept",
+                "Sec-Fetch-Site",
+                "Sec-Fetch-Mode",
+                "Sec-Fetch-User",
+                "Sec-Fetch-Dest",
+                "Accept-Encoding",
+                "Accept-Language",
+            ]);
+            expect(last?.rawHeaders.slice(0, 4)).toEqual([
+                "Host",
+                `127.0.0.1:${port}`,
+                "Connection",
+                "keep-alive",
+            ]);
+        } finally {
+            await client.close();
+        }
+    });
+
     it("firefox-135 sends exactly its headerOrder with lowercase field names", async () => {
         const client = makeClient("firefox-135");
         try {

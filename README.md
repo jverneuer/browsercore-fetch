@@ -538,6 +538,52 @@ HEADERS frames from the active browser profile:
   dispatcher, never on an HTTP/1.1 wire. An explicit header on the request
   wins; the profile default never overwrites or duplicates it.
 
+### TLS ClientHello vectors from the profile
+
+`profileToTlsConfig` translates the active profile's `tls` object into the
+`@browsercore/tls` `ClientHelloConfig`: cipher suites, key-share groups,
+advertised supported groups (`keyShareAdvertisedGroups`), signature algorithms,
+supported versions, extension order, the GREASE flag, the server name and the
+ALPN list. Two further fields exist for the Chrome 158 profile, and both are
+forwarded.
+
+- **`tls.opaqueExtensions`** is forwarded as `ClientHelloConfig.opaqueExtensions`
+  with each body decoded from the profile's lowercase hex into a `Uint8Array`;
+  the TLS builder emits every entry at the position its `type` has in
+  `extensionOrder`. An odd-length or non-hex body raises `FetchError`
+  (`invalid opaque extension body in profile: <value>`, offending value in
+  `details`), like every other profile-string boundary check. Enforced by the
+  `profileToTlsConfig` rows in `tests/profile.test.ts`
+  ("forwards tls.opaqueExtensions (hex → bytes) and
+  tls.greaseSignatureAlgorithms (chrome-158)", the odd-length / uppercase /
+  non-hex / empty-body rows) and by the loopback wire tap
+  `tests/chrome158-clienthello-wire.test.ts`
+  ("carries trust_anchors (0xca34) with exactly the profile's 186-byte body"),
+  which reads extension type `0xca34` and all 186 bytes off the wire.
+- **`tls.greaseSignatureAlgorithms`** is forwarded verbatim; when true, the
+  ClientHello's `signature_algorithms` leads with a per-connection GREASE value
+  (RFC 8701 §2) drawn independently of the other GREASE slots. The same wire
+  tap ("heads signature_algorithms with a GREASE value, then 0904 0905 0906,
+  then the profile's schemes") observes `GREASE, 0904, 0905, 0906` followed by
+  the profile's eleven schemes; the `chrome-140` row of that file observes
+  neither the GREASE head nor extension `0xca34`, and
+  `tests/profile.test.ts` pins the complete `chrome-140` config object so no
+  other field moved.
+- **Version requirement**: `chrome-158` needs `@browsercore/profiles` ≥ 0.2.10
+  and `@browsercore/tls` ≥ 0.6.4 (floors `^0.2.10` / `^0.6.4` in
+  `package.json`) — the profiles release defines the id and the two fields, the
+  tls release defines the two config fields and the `mldsa44/65/87` scheme
+  names. With an older `@browsercore/tls` the request fails at the fetch
+  boundary with `FetchError: invalid signature algorithm in profile: mldsa44`
+  (the allow-list rule enforced by `tests/profile.test.ts`,
+  "rejects an invalid signature algorithm with FetchError").
+- **`accept-encoding` zstd gap**: `chrome-158`'s browser-true list is
+  `gzip, deflate, br, zstd`, but `@browsercore/compression` 0.2.4 decodes
+  gzip/deflate/br only, so fetch advertises `gzip, deflate, br` rather than a
+  token it could not decompress (jverneuer/browsercore-compression#33 tracks
+  zstd); `tests/profile.test.ts` pins the filtered value
+  ("chrome-158's browser-true list goes out as 'gzip, deflate, br' (zstd gap)").
+
 ## Types
 
 | Export | Kind | Purpose |

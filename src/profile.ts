@@ -124,6 +124,38 @@ function asSignatureScheme(value: string): SignatureScheme {
     return value as SignatureScheme;
 }
 
+/**
+ * An opaque extension body is lowercase hex, even length, `^[0-9a-f]*$` — the
+ * same rule `@browsercore/profiles` validates at load time. Fetch re-checks it
+ * at this boundary because a profile can also arrive from a caller-built
+ * object (`MutableProfile`-style), and an odd or non-hex string would otherwise
+ * reach the TLS builder as a silently-truncated/misdecoded body.
+ */
+const HEX_BODY_PATTERN = /^[0-9a-f]*$/u;
+
+/**
+ * Decode an opaque extension body from the profile's hex into the bytes the
+ * TLS layer forwards verbatim (`ClientHelloConfig.opaqueExtensions` carries
+ * `Uint8Array`, the profiles package carries hex). Throws {@link FetchError}
+ * for an odd length or any character outside `0-9a-f`; an empty string is a
+ * valid zero-length body (the profiles rule allows it).
+ */
+function hexToBytes(type: number, value: string): Uint8Array {
+    if (!HEX_BODY_PATTERN.test(value) || value.length % 2 !== 0) {
+        throw new FetchError(`invalid opaque extension body in profile: ${value}`, {
+            details: { type, value },
+        });
+    }
+    const bytes = new Uint8Array(value.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+        const pair = value.slice(index * 2, index * 2 + 2);
+        // The pattern above guarantees both characters are hex digits, so the
+        // parse cannot yield NaN; noUncheckedIndexedAccess needs the fallback.
+        bytes[index] = Number.parseInt(pair, 16) || 0;
+    }
+    return bytes;
+}
+
 // Version strings the TLS layer recognizes. Legacy versions (TLS 1.2/1.1/1.0)
 // are advertised by real browsers for middlebox compatibility but are not
 // negotiated here — they are silently dropped.
@@ -189,6 +221,19 @@ function validateSupportedVersions(versions: readonly string[]): readonly Protoc
  * omitting the superset made the JA3 curve segment diverge from real Chrome.
  * Absent → field omitted → the TLS layer derives supported_groups from the
  * key-share groups (pre-0.2.4 behavior, backwards compatible).
+ *
+ * `opaqueExtensions` (profiles 0.2.10+, tls 0.6.4+) is forwarded as
+ * `opaqueExtensions` when present, each hex body decoded to a `Uint8Array`
+ * ({@link hexToBytes}); the TLS builder emits it at the position its `type`
+ * has in `extensionOrder`. This is how the chrome-158 profile's
+ * `trust_anchors` extension (0xca34, 186 bytes) reaches the wire. Absent →
+ * field omitted (older profiles keep their exact ClientHello).
+ *
+ * `greaseSignatureAlgorithms` (profiles 0.2.10+, tls 0.6.4+) is forwarded
+ * verbatim when present; true prepends a per-connection GREASE value to
+ * `signature_algorithms` (RFC 8701 §2), which is what distinguishes Chrome
+ * 158's list (`GREASE, mldsa44, mldsa65, mldsa87, …`) from chrome-140's.
+ * Absent → field omitted (the tls default false applies).
  */
 export function profileToTlsConfig(profile: BrowserProfile, serverName: string) {
     return {
@@ -199,6 +244,17 @@ export function profileToTlsConfig(profile: BrowserProfile, serverName: string) 
             : {
                   supportedGroups: profile.tls.keyShareAdvertisedGroups.map(asNamedGroup),
               }),
+        ...(profile.tls.opaqueExtensions === undefined
+            ? {}
+            : {
+                  opaqueExtensions: profile.tls.opaqueExtensions.map((extension) => ({
+                      type: extension.type,
+                      body: hexToBytes(extension.type, extension.body),
+                  })),
+              }),
+        ...(profile.tls.greaseSignatureAlgorithms === undefined
+            ? {}
+            : { greaseSignatureAlgorithms: profile.tls.greaseSignatureAlgorithms }),
         signatureAlgorithms: profile.tls.signatureAlgorithms.map(asSignatureScheme),
         supportedVersions: validateSupportedVersions(profile.tls.supportedVersions),
         extensionOrder: profile.tls.extensionOrder,
