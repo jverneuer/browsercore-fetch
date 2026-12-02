@@ -228,6 +228,137 @@ describe("profileToTlsConfig", () => {
             expect((err as FetchError).message).toContain("key-share group");
         }
     });
+
+    it("forwards tls.opaqueExtensions (hex → bytes) and tls.greaseSignatureAlgorithms (chrome-158)", () => {
+        // The two fields @browsercore/profiles 0.2.10 adds for chrome-158 had
+        // NO reader here before 0.5.3: the trust_anchors body stayed in the
+        // profile and signature_algorithms went out without its GREASE head.
+        const cfg = profileToTlsConfig(ChromeProfiles.chrome158, "example.com");
+        expect(cfg.greaseSignatureAlgorithms).toBe(true);
+        expect(cfg.opaqueExtensions).toHaveLength(1);
+        const extension = cfg.opaqueExtensions?.[0];
+        // 0xca34 — BoringSSL's provisional trust_anchors extension.
+        expect(extension?.type).toBe(0xca34);
+        // Decode the PROFILE's hex at the test boundary; the bytes are never
+        // pasted a second time. Buffer decodes hex; wrap so vitest compares
+        // byte content (a Buffer is not equal to a plain Uint8Array here).
+        const hex = ChromeProfiles.chrome158.tls.opaqueExtensions?.[0]?.body ?? "";
+        expect(hex).toMatch(/^[0-9a-f]*$/u);
+        const expectedBody = new Uint8Array(Buffer.from(hex, "hex"));
+        expect(expectedBody).toHaveLength(186);
+        expect(extension?.body).toEqual(expectedBody);
+        // Round-trip: what fetch handed the TLS layer is exactly the profile's
+        // body, byte for byte.
+        expect(Buffer.from(extension?.body ?? new Uint8Array()).toString("hex")).toBe(hex);
+    });
+
+    it("omits both keys when the profile does not declare them (chrome-140/128/120)", () => {
+        // Absent must stay ABSENT — an explicit `undefined` value would still
+        // be a key present in the object and would change the config shape the
+        // tls builder sees (exactOptionalPropertyTypes at the source).
+        const legacy = [
+            ChromeProfiles.chrome140,
+            ChromeProfiles.chrome128,
+            ChromeProfiles.chrome120,
+        ];
+        expect(legacy.map((profile) => profile.id)).toEqual(["chrome-140", "chrome-128", "chrome-120"]);
+        for (const profile of legacy) {
+            const cfg = profileToTlsConfig(profile, "example.com");
+            expect("opaqueExtensions" in cfg).toBe(false);
+            expect("greaseSignatureAlgorithms" in cfg).toBe(false);
+            expect(cfg.opaqueExtensions).toBeUndefined();
+            expect(cfg.greaseSignatureAlgorithms).toBeUndefined();
+        }
+    });
+
+    it("pins the complete chrome-140 config object, serverName aside — nothing else moved", () => {
+        // The full object as main built it (0.5.2). Adding the two chrome-158
+        // forwards must not perturb the profiles that do not declare them.
+        const cfg = profileToTlsConfig(ChromeProfiles.chrome140, "example.com") as unknown as Record<
+            string,
+            unknown
+        >;
+        delete cfg["serverName"];
+        expect(cfg).toEqual({
+            cipherSuites: [
+                "TLS_GREASE_RESERVED_0",
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_AES_256_GCM_SHA384",
+                "TLS_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+                "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+                "TLS_RSA_WITH_AES_128_GCM_SHA256",
+                "TLS_RSA_WITH_AES_256_GCM_SHA384",
+                "TLS_RSA_WITH_AES_128_CBC_SHA",
+                "TLS_RSA_WITH_AES_256_CBC_SHA",
+            ],
+            keyShareGroups: ["X25519MLKEM768", "x25519"],
+            supportedGroups: ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"],
+            signatureAlgorithms: [
+                "ecdsa_secp256r1_sha256",
+                "rsa_pss_rsae_sha256",
+                "rsa_pkcs1_sha256",
+                "ecdsa_secp384r1_sha384",
+                "rsa_pss_rsae_sha384",
+                "rsa_pkcs1_sha384",
+                "rsa_pss_rsae_sha512",
+                "rsa_pkcs1_sha512",
+            ],
+            supportedVersions: [{ name: "TLS 1.3", wire: 0x0304 }],
+            extensionOrder: [13, 65037, 17613, 45, 18, 35, 27, 0, 5, 11, 23, 51, 43, 65281, 10, 16],
+            grease: true,
+            alpnProtocols: ["h2", "http/1.1"],
+        });
+    });
+
+    it.each([
+        ["odd length", "abc"],
+        ["uppercase hex digit", "AB"],
+        ["non-hex character", "0g"],
+    ])("rejects an opaque extension body with %s (FetchError names the value)", (_label, body) => {
+        const profile = makeProfile();
+        profile.tls = { ...profile.tls, opaqueExtensions: [{ type: 0xca34, body }] };
+        expect(() => profileToTlsConfig(profile, "h")).toThrow(FetchError);
+        try {
+            profileToTlsConfig(profile, "h");
+            expect.unreachable("profileToTlsConfig should have thrown");
+        } catch (err) {
+            expect(err).toBeInstanceOf(FetchError);
+            expect((err as FetchError).message).toBe(
+                `invalid opaque extension body in profile: ${body}`,
+            );
+            expect((err as FetchError).details["value"]).toBe(body);
+            expect((err as FetchError).details["type"]).toBe(0xca34);
+        }
+    });
+
+    it("accepts an empty opaque extension body (zero-length Uint8Array)", () => {
+        // The profiles rule is ^[0-9a-f]*$ + even length — the empty string is
+        // a valid empty body, not an error.
+        const profile = makeProfile();
+        profile.tls = { ...profile.tls, opaqueExtensions: [{ type: 0xca34, body: "" }] };
+        const cfg = profileToTlsConfig(profile, "h");
+        expect(cfg.opaqueExtensions).toHaveLength(1);
+        expect(cfg.opaqueExtensions?.[0]?.body).toEqual(new Uint8Array(0));
+        expect(cfg.opaqueExtensions?.[0]?.body).toHaveLength(0);
+    });
+
+    it("forwards greaseSignatureAlgorithms=false explicitly (the key is present, value false)", () => {
+        // `undefined` is the ONLY absent signal; a profile that says false gets
+        // the key with false, which the tls builder treats identically but the
+        // config shape keeps honest.
+        const profile = makeProfile();
+        profile.tls = { ...profile.tls, greaseSignatureAlgorithms: false };
+        const cfg = profileToTlsConfig(profile, "h");
+        expect("greaseSignatureAlgorithms" in cfg).toBe(true);
+        expect(cfg.greaseSignatureAlgorithms).toBe(false);
+    });
 });
 
 describe("profileHttp2Settings", () => {
@@ -382,6 +513,17 @@ describe("profileAcceptEncoding", () => {
         const profile = makeProfile();
         profile.http1.acceptEncoding = "zstd, future-codec";
         expect(profileAcceptEncoding(profile)).toBe("");
+    });
+
+    it("chrome-158's browser-true list goes out as 'gzip, deflate, br' (zstd gap)", () => {
+        // KNOWN GAP, deliberately not touched by 0.5.3: chrome-158 declares
+        // "gzip, deflate, br, zstd" but @browsercore/compression 0.2.4 decodes
+        // gzip/deflate/br/identity only — no zstd provider. Advertising zstd we
+        // cannot decompress would make responses undecodable, so it is dropped
+        // (jverneuer/browsercore-compression#33 tracks zstd). Pinned here so
+        // the divergence from real Chrome stays visible.
+        expect(ChromeProfiles.chrome158.http1.acceptEncoding).toBe("gzip, deflate, br, zstd");
+        expect(profileAcceptEncoding(ChromeProfiles.chrome158)).toBe("gzip, deflate, br");
     });
 });
 
